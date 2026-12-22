@@ -44,11 +44,13 @@ class MemoryCaches {
 }
 type Listener = (event: unknown) => void;
 type StaticFixture = Readonly<{ url: string; body: string; type: string }>;
+type TimerFixture = Readonly<{ setTimeout(callback: () => void, delay: number): number; clearTimeout(id: number): void }>;
 function isListener(value: unknown): value is Listener { return typeof value === 'function'; }
-async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = [], fetchOverride?: (request: Request | string) => Promise<Response>): Promise<Readonly<{
+async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = [], fetchOverride?: (request: Request | string) => Promise<Response>, timers?: TimerFixture): Promise<Readonly<{
     caches: MemoryCaches; events: Map<string, Listener>; requests: string[];
     setOffline(value: boolean): void; setCorrupt(value: boolean): void;
     skipped(): boolean; request(request: Request): Promise<Response>; install(): Promise<void>; activate(): Promise<void>;
+    pendingData(): number;
 }>> {
     const body = '<!doctype html><title>Quiz</title>';
     const files = [{ url: '/quiz/index.html', body, type: 'text/html' }, ...extra];
@@ -58,7 +60,7 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
     const source = await readFile(new URL('../../src/service-worker.ts', import.meta.url), 'utf8');
     const code = stripTypeScriptTypes(source).replace(/export\s*\{\s*\};?/u, '');
     const context = vm.createContext({
-        URL, Request, Response, AbortController, setTimeout, clearTimeout, crypto: webcrypto,
+        URL, Request, Response, AbortController, setTimeout: timers?.setTimeout ?? setTimeout, clearTimeout: timers?.clearTimeout ?? clearTimeout, crypto: webcrypto,
         __APP_VERSION__: version,
         __PRECACHE__: files.map(file => ({ url: file.url, size: Buffer.byteLength(file.body), sha256: createHash('sha256').update(file.body).digest('hex') })),
         caches: storage,
@@ -92,7 +94,8 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
             events.get('fetch')?.({ request, respondWith(value: Promise<Response>) { response = value; }, waitUntil(value: Promise<void>) { background = value; } });
             const result = await response; await background; return result;
         },
-        install() { return lifetime('install'); }, activate() { return lifetime('activate'); }
+        install() { return lifetime('install'); }, activate() { return lifetime('activate'); },
+        pendingData() { const count: unknown = vm.runInContext('dataTickets.size', context); if (typeof count !== 'number') throw new Error('counter'); return count; }
     };
 }
 
@@ -335,4 +338,83 @@ await test('既知共有HTMLのcurrent cacheが失われてもindexや旧版head
     await current.delete('https://example.test/quiz/share/data/sample/math-v3.html');
     worker.setOffline(true);
     await assert.rejects(worker.request(navigation('https://example.test/quiz/share/data/sample/math-v3.html?scope=math')), /offline/u);
+});
+
+function dispatchData(worker: Awaited<ReturnType<typeof workerHarness>>, request: Request) {
+    let response = Promise.resolve(Response.error()); let finished = Promise.resolve();
+    worker.events.get('fetch')?.({ request, respondWith(value: Promise<Response>) { response = value; }, waitUntil(value: Promise<void>) { finished = value; } });
+    return { response, finished };
+}
+
+for (const later of [200, 404, 410, 500]) await test(`遅い旧bodyより後の${later}を優先し、旧body読了を待たず応答する`, async () => {
+    let mode: 'seed' | 'slow' | 'later' = 'seed'; let release = (): void => undefined;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => {
+        if (mode === 'slow') return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"old":true}')); release = () => controller.close();
+        } }), { headers: { 'Content-Type': 'application/json' } }));
+        return Promise.resolve(new Response(mode === 'seed' ? '{"seed":true}' : '{"new":true}',
+            { status: mode === 'seed' ? 200 : later, headers: { 'Content-Type': 'application/json' } }));
+    });
+    const request = new Request('https://arbitrary.test/race.json'); await worker.request(request);
+    mode = 'slow'; const slow = dispatchData(worker, request); assert.equal((await slow.response).status, 200);
+    mode = 'later'; const response = await worker.request(request);
+    assert.equal(response.status, later === 500 ? 200 : later);
+    release(); await slow.finished;
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    const retained = await cache.match(request);
+    if (later === 404 || later === 410) assert.equal(retained, undefined);
+    else assert.equal(await retained?.text(), later === 500 ? '{"seed":true}' : '{"new":true}');
+    assert.equal(worker.pendingData(), 0);
+});
+
+for (const failed of [false, true]) for (const latestStatus of [200, 404]) await test(`進行中putの${failed ? '失敗' : '成功'}後に${latestStatus}を確定し、queueを止めない`, async () => {
+    let revision = 1; let status = 200;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => Promise.resolve(new Response(JSON.stringify({ revision }), { status, headers: { 'Content-Type': 'application/json' } })));
+    const request = new Request('https://arbitrary.test/put-order.json'); await worker.request(request);
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    let release = (): void => undefined; let started = (): void => undefined;
+    const gate = new Promise<void>(resolve => { release = resolve; }); const entered = new Promise<void>(resolve => { started = resolve; });
+    const original = cache.put.bind(cache); let delayed = false;
+    cache.put = async (key, response) => {
+        if (!delayed) { delayed = true; started(); await gate; if (failed) throw new DOMException('quota', 'QuotaExceededError'); }
+        await original(key, response);
+    };
+    revision = 2; const old = dispatchData(worker, request); await entered;
+    revision = 3; status = latestStatus; const fresh = dispatchData(worker, request);
+    if (latestStatus === 200) assert.equal(await (await fresh.response).text(), '{"revision":3}');
+    else await new Promise<void>(resolve => setImmediate(resolve));
+    release(); await Promise.all([old.finished, fresh.finished]);
+    assert.equal(await (await cache.match(request))?.text(), latestStatus === 404 ? undefined : '{"revision":3}'); assert.equal(worker.pendingData(), 0);
+});
+
+await test('旧404のheader到着が新200より遅れても保存した新応答を削除しない', async () => {
+    let mode: 'seed' | 'old' | 'new' = 'seed'; let release = (): void => undefined;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => {
+        if (mode === 'old') return new Promise<Response>(resolve => { release = () => resolve(new Response('{}', { status: 404 })); });
+        return Promise.resolve(new Response(JSON.stringify({ mode }), { headers: { 'Content-Type': 'application/json' } }));
+    });
+    const request = new Request('https://arbitrary.test/header-order.json'); await worker.request(request);
+    mode = 'old'; const old = dispatchData(worker, request); await new Promise<void>(resolve => setImmediate(resolve));
+    mode = 'new'; await worker.request(request); release(); await old.finished;
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    assert.equal(await (await cache.match(request))?.text(), '{"mode":"new"}'); assert.equal(worker.pendingData(), 0);
+});
+
+await test('完了しない取得でも追跡URLは128件以下で、lease後の後着応答を保存しない', async () => {
+    let nextTimer = 0; const callbacks = new Map<number, Readonly<{ callback: () => void; delay: number }>>();
+    const timers: TimerFixture = { setTimeout(callback, delay) { const id = ++nextTimer; callbacks.set(id, { callback, delay }); return id; }, clearTimeout(id) { callbacks.delete(id); } };
+    const releases: Array<() => void> = [];
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => new Promise<Response>(resolve => {
+        releases.push(() => resolve(new Response('{"late":true}', { headers: { 'Content-Type': 'application/json' } })));
+    }), timers);
+    const pending = Array.from({ length: 140 }, (_, index) => dispatchData(worker, new Request(`https://arbitrary.test/pending/${index}.json`)));
+    assert.equal(worker.pendingData(), 128);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(releases.length, 140);
+    for (const timer of [...callbacks.values()]) if (timer.delay === 20_000) timer.callback();
+    assert.equal(worker.pendingData(), 0);
+    for (const release of releases) release();
+    await Promise.all(pending.map(item => item.finished));
+    assert.equal([...worker.caches.values.values()].flatMap(cache => [...cache.entries]).length, 0);
+    assert.equal(callbacks.size, 0);
 });
