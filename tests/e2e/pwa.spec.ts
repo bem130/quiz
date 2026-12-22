@@ -35,7 +35,7 @@ async function ready(page: Page): Promise<void> {
 
 test('本番buildをprecacheした後はofflineで草稿を編集保存し、browser再起動後に出題と回答を保存できる', async ({ playwright, browserName }) => {
     const server = await versionServer();
-    const profile = await mkdtemp(path.join(os.tmpdir(), 'quiz-pwa-profile-'));
+    const profile = await mkdtemp(path.join(os.tmpdir(), 'qpwa-'));
     let context: BrowserContext | undefined;
     try {
     context = await playwright[browserName].launchPersistentContext(profile, { headless: true });
@@ -91,7 +91,7 @@ test('本番buildをprecacheした後はofflineで草稿を編集保存し、bro
     expect(errors).toEqual([]);
     } finally {
         await context?.close(); await server.close();
-        expect(path.dirname(profile)).toBe(os.tmpdir()); expect(path.basename(profile).startsWith('quiz-pwa-profile-')).toBe(true);
+        expect(path.dirname(profile)).toBe(os.tmpdir()); expect(path.basename(profile).startsWith('qpwa-')).toBe(true);
         await rm(profile, { recursive: true, force: true });
     }
 });
@@ -178,8 +178,12 @@ async function nextVersion(original: string, output: string, version: string): P
         build: { outDir: output, emptyOutDir: false, target: 'es2022', lib: { entry: path.resolve('src/service-worker.ts'), formats: ['iife'], name: 'QuizServiceWorker', fileName: () => 'sw.js' } }
     });
 }
-type VersionServer = Readonly<{ baseURL: string; nextVersion: string; editorAsset: string; integrityAsset: string; mimeAsset: string; mimeAssetHash: string; requests: readonly string[]; publish(): void; breakInstall(): void; breakMimeInstall(): void; repairInstall(): void; denyAsset(asset: string): void; holdData(): void; releaseData(): void; close(): Promise<void> }>;
-async function versionServer(): Promise<VersionServer> {
+type CacheFault = 'none' | 'size' | 'hash' | 'mime';
+type ValidationRequest = Readonly<{ status: number; ifNoneMatch: string | null; etag: string; bytes: number }>;
+type VersionServer = Readonly<{ baseURL: string; nextVersion: string; editorAsset: string; integrityAsset: string; mimeAsset: string; mimeAssetHash: string; requests: readonly string[];
+    validationRequests: readonly ValidationRequest[]; fontHash: string; fontSize: number; cacheFault(value: CacheFault): void;
+    publish(): void; breakInstall(): void; breakMimeInstall(): void; repairInstall(): void; denyAsset(asset: string): void; holdData(): void; releaseData(): void; close(): Promise<void> }>;
+async function versionServer(options: Readonly<{ revalidate?: boolean }> = {}): Promise<VersionServer> {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'quiz-pwa-update-'));
     const original = path.resolve('dist'); const next = path.join(directory, 'next');
     const oldVersion = versionFrom(JSON.parse(await readFile(path.join(original, 'app-version.json'), 'utf8')));
@@ -189,6 +193,10 @@ async function versionServer(): Promise<VersionServer> {
     if (!editorAsset) throw new Error('Lazy editor chunk missing');
     const fontAsset = (await outputFiles(next)).find(file => file.endsWith('.woff2'));
     if (!fontAsset) throw new Error('Font precache asset missing');
+    const font = await readFile(path.join(next, fontAsset));
+    const fontHash = createHash('sha256').update(font).digest('hex');
+    const validationRequests: ValidationRequest[] = [];
+    let cacheFault: CacheFault = 'none';
     const mimeAsset = (await outputFiles(next)).find(file => /^assets\/editor-[^/]+\.js$/u.test(file));
     if (!mimeAsset) throw new Error('Next editor asset missing');
     const mimeAssetHash = createHash('sha256').update(await readFile(path.join(next, mimeAsset))).digest('hex');
@@ -202,6 +210,10 @@ async function versionServer(): Promise<VersionServer> {
     const server = createServer((request, response) => {
         async function serve(): Promise<void> {
             const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+            // No controlling SW: seed the browser HTTP cache independently of CacheStorage.
+            if (options.revalidate && url.pathname === '/warm.html') {
+                response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' }).end('<!doctype html><title>HTTP cache seed</title>'); return;
+            }
             if (!url.pathname.startsWith('/quiz/')) { response.writeHead(404).end(); return; }
             const relative = decodeURIComponent(url.pathname.slice('/quiz/'.length)) || 'index.html';
             requests.push(relative);
@@ -219,6 +231,16 @@ async function versionServer(): Promise<VersionServer> {
             if (checked.startsWith('..') || path.isAbsolute(checked)) { response.writeHead(400).end(); return; }
             try {
                 const body = await readFile(file);
+                if (options.revalidate && relative === fontAsset) {
+                    const payload = cacheFault === 'size' ? body.subarray(1) : Buffer.from(body);
+                    if (cacheFault === 'hash') payload.writeUInt8(payload.readUInt8(0) ^ 1, 0);
+                    const etag = `"${createHash('sha256').update(payload).digest('hex')}"`;
+                    const ifNoneMatch = typeof request.headers['if-none-match'] === 'string' ? request.headers['if-none-match'] : null;
+                    const status = ifNoneMatch === etag ? 304 : 200;
+                    validationRequests.push({ status, ifNoneMatch, etag, bytes: status === 304 ? 0 : payload.byteLength });
+                    response.writeHead(status, { 'Content-Type': cacheFault === 'mime' ? 'text/html' : contentType(file), 'Cache-Control': 'public, max-age=3600', ETag: etag });
+                    response.end(status === 304 ? undefined : payload); return;
+                }
                 response.writeHead(200, { 'Content-Type': brokenMime && relative === mimeAsset ? 'text/html' : contentType(file), 'Cache-Control': 'no-store', Vary: 'Origin' });
                 response.end(body);
             } catch { response.writeHead(404).end(); }
@@ -230,6 +252,7 @@ async function versionServer(): Promise<VersionServer> {
     if (!address || typeof address === 'string') throw new Error('server address missing');
     return {
         baseURL: `http://127.0.0.1:${address.port}/quiz/`, nextVersion: nextId, editorAsset, integrityAsset: fontAsset, mimeAsset, mimeAssetHash, requests,
+        validationRequests, fontHash, fontSize: font.byteLength, cacheFault(value) { cacheFault = value; },
         publish() { current = next; }, breakInstall() { brokenInstall = true; current = next; }, breakMimeInstall() { brokenMime = true; current = next; },
         repairInstall() { brokenInstall = false; brokenMime = false; denied.clear(); }, denyAsset(asset) { denied.add(asset); },
         holdData() { dataGate = new Promise<void>(resolve => { releaseData = resolve; }); },
@@ -241,6 +264,69 @@ async function versionServer(): Promise<VersionServer> {
         }
     };
 }
+
+for (const fault of ['none', 'size', 'hash', 'mime'] as const) test(`fresh HTTP cacheを実workerで再検証し${fault === 'none' ? '304等の本文を検証して新版を準備する' : `${fault}不正を拒否して旧版を保持する`}`, async ({ page, context, browserName }) => {
+    const server = await versionServer({ revalidate: true });
+    const warnings = await captureInstallDiagnostics(page);
+    try {
+        await page.goto(server.baseURL); await ready(page);
+        const oldDatabase = await databaseSnapshot(page);
+        server.cacheFault(fault);
+        const warm = await context.newPage();
+        await warm.goto(new URL('../warm.html', server.baseURL).href);
+        expect(await warm.evaluate(() => navigator.serviceWorker.controller)).toBeNull();
+        const seeded = await warm.evaluate(async url => {
+            const response = await fetch(url, { cache: 'reload' });
+            return { status: response.status, cacheControl: response.headers.get('cache-control'), etag: response.headers.get('etag'), bytes: (await response.arrayBuffer()).byteLength };
+        }, `${server.baseURL}${server.integrityAsset}`);
+        expect(seeded.status).toBe(200); expect(seeded.cacheControl).toBe('public, max-age=3600'); expect(seeded.etag).not.toBeNull();
+        expect(seeded.bytes).toBe(fault === 'size' ? server.fontSize - 1 : server.fontSize);
+        await warm.close();
+        const before = server.validationRequests.length;
+        server.publish();
+        const state = await page.evaluate(async () => {
+            const registration = await navigator.serviceWorker.getRegistration();
+            if (!registration) throw new Error('SW registration missing');
+            const terminal = new Promise<string>(resolve => {
+                registration.addEventListener('updatefound', () => {
+                    const worker = registration.installing;
+                    if (worker) worker.addEventListener('statechange', () => { if (worker.state === 'installed' || worker.state === 'redundant') resolve(worker.state); });
+                }, { once: true });
+            });
+            await registration.update(); return terminal;
+        });
+        expect(state).toBe(fault === 'none' ? 'installed' : 'redundant');
+        const revalidation = server.validationRequests.slice(before);
+        // A fresh cached response must still cause an actual server request.
+        expect(revalidation.length).toBeGreaterThan(0);
+        if (browserName !== 'webkit') expect(revalidation).toEqual(expect.arrayContaining([expect.objectContaining({ status: 304, ifNoneMatch: seeded.etag, bytes: 0 })]));
+        const receipt = test.info().outputPath('http-cache-revalidation.json');
+        await writeFile(receipt, JSON.stringify({ browserName, fault, seeded, revalidation }, null, 2), 'utf8');
+        await test.info().attach('http-cache-revalidation.json', { path: receipt, contentType: 'application/json' });
+        if (fault === 'none') {
+            const cached = await page.evaluate(async ({ version, url }) => {
+                const name = (await caches.keys()).find(name => name.includes(':static:') && name.endsWith(version));
+                if (!name) throw new Error('Next static cache missing');
+                const response = await (await caches.open(name)).match(url);
+                if (!response) throw new Error('Revalidated font missing');
+                const body = await response.arrayBuffer();
+                const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))].map(byte => byte.toString(16).padStart(2, '0')).join('');
+                return { status: response.status, mime: response.headers.get('content-type'), size: body.byteLength, hash };
+            }, { version: server.nextVersion, url: `${server.baseURL}${server.integrityAsset}` });
+            expect(cached).toEqual({ status: 200, mime: 'font/woff2', size: server.fontSize, hash: server.fontHash });
+        } else {
+            await expectInstallDiagnostic(page, warnings, fault === 'mime' ? 'mime' : 'integrity', server.integrityAsset);
+            const state = await page.evaluate(async () => {
+                const registration = await navigator.serviceWorker.getRegistration();
+                return { active: registration?.active?.state, waiting: registration?.waiting?.state ?? 'none', caches: await caches.keys() };
+            });
+            expect(state.active).toBe('activated'); expect(state.waiting).toBe('none');
+            expect(state.caches.some(name => name.endsWith(server.nextVersion))).toBe(false);
+            expect(state.caches.filter(name => name.includes(':static:'))).toHaveLength(1);
+        }
+        expect(await databaseSnapshot(page)).toEqual(oldDatabase);
+    } finally { await server.close(); }
+});
 
 test('native SWは遅い大JSONの本文完了やcache判定を待たずページへ応答する', async ({ page }) => {
     const server = await versionServer();
