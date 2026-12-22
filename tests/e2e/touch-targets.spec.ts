@@ -29,7 +29,7 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
                 next += 1; ids.set(node, next); return next;
             };
             for (const type of ['keydown', 'keyup', 'click', 'change', 'focusin', 'focusout']) document.addEventListener(type, event => {
-                const record: ActivationTrace = { type, key: event instanceof KeyboardEvent ? event.key : '',
+                const record: ActivationTrace = { type, key: event instanceof KeyboardEvent && event.key === ' ' ? 'Space' : '',
                     detail: event instanceof UIEvent ? event.detail : 0, pointerType: event instanceof PointerEvent ? event.pointerType : '',
                     node: id(event.target), focus: id(document.activeElement), prevented: false };
                 window.touchKeyboardTrace.push(record); if (window.touchKeyboardTrace.length > 40) window.touchKeyboardTrace.shift();
@@ -57,8 +57,10 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
                 await checkbox.focus(); await page.keyboard.press('Space');
                 try { await expect(checkbox).toBeChecked({ checked }); }
                 catch (error) {
+                    const events = await page.evaluate(() => window.touchKeyboardTrace);
+                    console.error('TAP_SPACE_DIAGNOSTIC', JSON.stringify({ viewport, scale, checked, events }));
                     await testInfo.attach(`tap-space-${viewport.width}-${scale}.json`, {
-                        body: JSON.stringify(await page.evaluate(() => window.touchKeyboardTrace), null, 2), contentType: 'application/json'
+                        body: JSON.stringify(events, null, 2), contentType: 'application/json'
                     });
                     throw error;
                 }
