@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { readFile, writeFile } from 'node:fs/promises';
+import { readMenuReload } from '../../src/web/menu-reload.ts';
 
 const fixture = JSON.stringify({ version: 3, title: 'リロードの位置確認', description: '保存対象は位置と展開だけ',
     table: [{ id: 'a', term: 'A' }, { id: 'b', term: 'B' }],
@@ -30,8 +31,24 @@ async function position(page: Page) {
         return { key: node.getAttribute('data-ui-key'), top: node.scrollTop, left: node.scrollLeft,
             anchor: anchor?.getAttribute('data-ui-key') ?? null,
             offset: anchor === undefined ? null : anchor.getBoundingClientRect().top - box.top,
-            height: node.clientHeight, scrollHeight: node.scrollHeight };
+            height: node.clientHeight, scrollHeight: node.scrollHeight, width: node.clientWidth, scrollWidth: node.scrollWidth,
+            rectTop: box.top, rectLeft: box.left };
     }));
+}
+async function reloadDiagnostic(page: Page) {
+    const context = await page.evaluate(() => {
+        const active = document.activeElement;
+        const owner = active instanceof Element ? active.closest('[data-menu-scroll]') : null;
+        const root = getComputedStyle(document.documentElement);
+        return { fonts: { status: document.fonts.status, kleeReady: document.fonts.check('14px "Klee One"'),
+            faces: Array.from(document.fonts).map(font => ({ family: font.family, status: font.status })) },
+        focus: { tag: active?.tagName, label: active?.getAttribute('aria-label'), owner: owner?.getAttribute('data-ui-key') ?? null },
+        viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio, visualScale: visualViewport?.scale },
+        style: { font: root.fontFamily, size: root.fontSize, lineHeight: root.lineHeight, scale: root.getPropertyValue('--text-scale') },
+        history: history.state as unknown, href: location.href };
+    });
+    // Never log raw history or input values, including on an assertion failure.
+    return { ...context, history: readMenuReload(context.history, context.href), positions: await position(page) };
 }
 async function arrange(page: Page, mobile = false): Promise<void> {
     await expand(page, settings); await expand(page, backup);
@@ -50,7 +67,12 @@ test.beforeEach(async ({ page, context }) => {
     await context.route('**/quiz/reload.json', route => route.fulfill({ contentType: 'application/json', body: fixture }));
 });
 
-for (const width of [1280, 390]) test(`${width}pxのリロードで展開とscrollだけを復元し、入力・focusは復元しない`, async ({ page }) => {
+for (const width of [1280, 390]) test(`${width}pxのリロードで展開とscrollだけを復元し、入力・focusは復元しない`, async ({ page, browserName }, testInfo) => {
+    let beforeDiagnostic: Awaited<ReturnType<typeof reloadDiagnostic>> | null = null;
+    let afterDiagnostic: Awaited<ReturnType<typeof reloadDiagnostic>> | null = null;
+    const profile = { kind: 'isolated nonpersistent Playwright context', browser: browserName, project: testInfo.project.name,
+        platform: process.platform, retry: testInfo.retry, repeat: testInfo.repeatEachIndex, worker: testInfo.workerIndex };
+    try {
     await page.setViewportSize({ width, height: 800 }); await page.goto('./'); await ready(page);
     await expand(page, settings); await page.getByRole('button', { name: 'UIスケール 140%', exact: true }).click();
     await arrange(page, width < 900);
@@ -58,11 +80,14 @@ for (const width of [1280, 390]) test(`${width}pxのリロードで展開とscro
     // Screenshot preparation also waits for fonts/layout. Measure after that on
     // both sides, so a pending native caret reveal is not mistaken for restore drift.
     await page.screenshot({ path: test.info().outputPath('before-reload.png') });
-    const before = await position(page); expect(before.some(node => node.top > 0)).toBe(true);
+    beforeDiagnostic = await reloadDiagnostic(page);
+    const before = beforeDiagnostic.positions; expect(before.some(node => node.top > 0)).toBe(true);
     await page.reload(); await ready(page);
     await expect(detail(page, settings)).toHaveAttribute('open', ''); await expect(detail(page, backup)).toHaveAttribute('open', '');
     await page.screenshot({ path: test.info().outputPath('after-reload.png') });
-    const after = await position(page);
+    afterDiagnostic = await reloadDiagnostic(page);
+    const after = afterDiagnostic.positions;
+    await writeFile(testInfo.outputPath('positions.json'), JSON.stringify({ profile, before: beforeDiagnostic, after: afterDiagnostic }), 'utf8');
     for (const previous of before) {
         const restored = after.find(node => node.key === previous.key);
         expect(Math.abs((restored?.top ?? -1) - previous.top)).toBeLessThanOrEqual(2);
@@ -76,7 +101,10 @@ for (const width of [1280, 390]) test(`${width}pxのリロードで展開とscro
     expect(await page.evaluate(() => document.documentElement.style.getPropertyValue('--text-scale'))).toBe('0.84');
     const state: unknown = await page.evaluate((): unknown => history.state);
     expect(JSON.stringify(state)).not.toContain('非保存の入力秘密'); expect(JSON.stringify(state)).not.toContain('focus');
-    await writeFile(test.info().outputPath('positions.json'), JSON.stringify({ before, after }), 'utf8');
+    } catch (error) {
+        console.error('MENU_RELOAD_DIAGNOSTIC', JSON.stringify({ width, profile, before: beforeDiagnostic, after: afterDiagnostic }));
+        throw error;
+    }
 });
 
 test('別タブ・別共有URLと別ユーザーへ前のメニュー位置を転記しない', async ({ page }) => {
