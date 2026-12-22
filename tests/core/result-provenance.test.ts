@@ -1,5 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import type { CompactSourceInput } from '../../src/core/compact-result.ts';
 import { packageIdentity } from '../../src/core/identity.ts';
 import { parseQuiz, serializeQuiz } from '../../src/core/schema.ts';
@@ -13,6 +14,11 @@ function source(url: string, wire: unknown = quiz): CompactSourceInput {
     return { packageId: id.value, revision: serializeQuiz(parsed.value), source: { kind: 'remote', url }, git: { kind: 'unknown' } };
 }
 function response(value: unknown, status = 200): Response { return new Response(JSON.stringify(value), { status }); }
+function deferred<T>(): Readonly<{ promise: Promise<T>; resolve(value: T): void }> {
+    let resolve: (value: T) => void = () => { throw new Error('Promiseの準備が終わっていない'); };
+    const promise = new Promise<T>(done => { resolve = done; });
+    return { promise, resolve };
+}
 
 await test('任意project Pagesの同repository照合はAPIを一回共有し、canonical一致だけ採用する', async () => {
     const calls: string[] = [];
@@ -63,19 +69,65 @@ await test('HEAD本文不一致・不正schema・不正SHA・offline・403/429�
     }
 });
 
-await test('同時通信は2件まで、Abort無視fetchでもbatch期限でunknownを返し後着値を適用しない', async () => {
+await test('同時通信は2件までで、一件の完了ごとに待機中の次の通信を開始する', async context => {
+    // Dateとtimerを同じ時計で止め、OS負荷をbatch期限と混同しない。
+    // https://nodejs.org/docs/latest-v24.x/api/test.html#mocking-timers
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+    // この試験は通信枠を検証する。digestの非同期完了順だけをmicrotaskへ固定する。
+    // 本文照合・実digestの経路は他の正例/不一致試験で検証する。
+    context.mock.method(globalThis.crypto.subtle, 'digest', () => Promise.resolve(new ArrayBuffer(32)));
     let active = 0; let peak = 0;
-    const input = [1, 2, 3, 4].map(i => source(`https://user.github.io/repo${i}/a.json`));
+    const input = [1, 2, 3, 4].map(i => source(`https://raw.githubusercontent.com/user/repo/${SHA}/${i}.json`));
+    const second = deferred<void>(); const third = deferred<void>(); const fourth = deferred<void>();
     const releases: Array<() => void> = [];
-    const result = await resolveResultProvenance(input, { timeoutMs: 15, fetch: () => {
+    const pending = resolveResultProvenance(input, { fetch: () => {
         active++; peak = Math.max(peak, active);
-        return new Promise<Response>(resolve => { releases.push(() => { active--; resolve(response([{ sha: SHA }])); }); });
+        const reply = deferred<Response>();
+        releases.push(() => { active--; reply.resolve(response(quiz)); });
+        if (releases.length === 2) second.resolve();
+        if (releases.length === 3) third.resolve();
+        if (releases.length === 4) fourth.resolve();
+        return reply.promise;
     } });
-    assert.equal(peak, 2); assert.equal(releases.length, 2);
-    assert.ok(result.every(item => item.git.kind === 'unknown'));
-    for (const release of releases) release();
+    await second.promise;
+    assert.equal(active, 2); assert.equal(peak, 2); assert.equal(releases.length, 2);
+    const firstReply = releases.at(0); assert.ok(firstReply); firstReply();
+    await third.promise;
+    assert.equal(active, 2); assert.equal(peak, 2); assert.equal(releases.length, 3);
+    const secondReply = releases.at(1); assert.ok(secondReply); secondReply();
+    await fourth.promise;
+    assert.equal(active, 2); assert.equal(peak, 2); assert.equal(releases.length, 4);
+    for (const release of releases.slice(2)) release();
+    const result = await pending;
+    assert.equal(active, 0); assert.equal(peak, 2);
+    assert.ok(result.every(item => item.git.kind === 'verified'));
+});
+
+await test('Abort無視fetchも15msの仮想期限でunknownを返し、後着値を結果やcacheへ適用しない', async context => {
+    context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+    const resolver = createResultProvenanceResolver();
+    const input = [1, 2, 3, 4].map(index => source(`https://raw.githubusercontent.com/user/repo/${SHA}/${index}.json`));
+    const started = deferred<void>(); const replies: ReturnType<typeof deferred<Response>>[] = [];
+    const signals: AbortSignal[] = []; let settled = false; let calls = 0;
+    const pending = resolver.resolve(input, { timeoutMs: 15, fetch: (_url, options) => {
+        calls++; assert.ok(options.signal); signals.push(options.signal);
+        const reply = deferred<Response>(); replies.push(reply); if (calls === 2) started.resolve(); return reply.promise;
+    } }).then(result => { settled = true; return result; });
+    await started.promise;
+    context.mock.timers.tick(14);
     await Promise.resolve(); await Promise.resolve();
+    assert.equal(settled, false); assert.equal(calls, 2); assert.ok(signals.every(signal => !signal.aborted));
+    context.mock.timers.tick(1);
+    const result = await pending;
+    assert.equal(settled, true); assert.ok(signals.every(signal => signal.aborted)); assert.equal(calls, 2);
     assert.ok(result.every(item => item.git.kind === 'unknown'));
+    // 期限後もfetchを成功させる。stream/microtaskを実event loopへ渡してから確認する。
+    for (const reply of replies) reply.resolve(response(quiz)); await setImmediate();
+    assert.ok(result.every(item => item.git.kind === 'unknown')); assert.equal(calls, 2);
+    // 正当なunknownの30秒TTL後に再取得する。後着positiveがcacheへ入る退行も拒否する。
+    context.mock.timers.tick(30_000);
+    const retried = await resolver.resolve(input, { fetch: () => { calls++; return Promise.resolve(response(quiz)); } });
+    assert.equal(calls, 6); assert.ok(retried.every(item => item.git.kind === 'verified'));
 });
 
 await test('5MBを超えるrawは採用せずstreamを終了し、既知結果を入力から無条件継承しない', async () => {
