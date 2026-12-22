@@ -106,7 +106,34 @@ async function findStatic(request: Request): Promise<Response | undefined> {
     }
     return undefined;
 }
-async function cacheData(request: Request, response: Response): Promise<void> {
+type DataTicket = Readonly<{ current(): boolean; finish(): void }>;
+const dataTickets = new Map<string, DataTicket>();
+let dataWrites: Promise<void> = Promise.resolve();
+function beginData(request: Request): DataTicket {
+    const url = new URL(request.url); url.hash = '';
+    const key = url.href;
+    const previous = dataTickets.get(key);
+    // Requests still reach the network when retention is saturated.
+    if (!previous && dataTickets.size >= 128) return { current: () => false, finish() {} };
+    previous?.finish();
+    const ticket: DataTicket = {
+        current: () => dataTickets.get(key) === ticket,
+        finish() { clearTimeout(expiry); if (dataTickets.get(key) === ticket) dataTickets.delete(key); }
+    };
+    dataTickets.set(key, ticket);
+    // Fetch and body reads each have an 8s budget; orphaned work cannot retain
+    // URL keys forever, even if a platform operation ignores cancellation.
+    const expiry = setTimeout(() => ticket.finish(), 20_000);
+    return ticket;
+}
+function mutateData(ticket: DataTicket, action: () => Promise<void>): Promise<void> {
+    const task = dataWrites.then(async () => { if (ticket.current()) await action(); });
+    dataWrites = task.catch(() => undefined);
+    return task;
+}
+
+async function cacheData(request: Request, response: Response, ticket: DataTicket): Promise<void> {
+    if (!ticket.current()) return;
     const directives = response.headers.get('Cache-Control') ?? '';
     if (!response.ok || response.type === 'opaque' || /(?:no-store|private)/iu.test(directives)) return;
     if (!/(?:application\/(?:[^;]+\+)?json|image\/svg\+xml)/iu.test(response.headers.get('Content-Type') ?? '')) return;
@@ -128,17 +155,30 @@ async function cacheData(request: Request, response: Response): Promise<void> {
             const chunk = await reader.read();
             if (chunk.done) { complete = true; break; }
             size += chunk.value.byteLength;
-            if (size > MAX_DATA_BYTES) { cancel(); return; }
+            if (size > MAX_DATA_BYTES || !ticket.current()) { cancel(); return; }
         }
     } finally { clearTimeout(timeout); if (!complete) cancel(); reader.releaseLock(); }
     if (!complete || expired) return;
-    const cache = await caches.open(dataName);
-    await cache.delete(request); await cache.put(request, cachedResponse);
-    const keys = await cache.keys();
-    for (const key of keys.slice(0, Math.max(0, keys.length - MAX_DATA_ENTRIES))) await cache.delete(key);
+    await mutateData(ticket, async () => {
+        const cache = await caches.open(dataName);
+        if (!ticket.current()) return;
+        // put replaces atomically; a preceding delete would lose the old value
+        // if replacement fails. Only cache mutations enter this queue.
+        await cache.put(request, cachedResponse);
+        const keys = await cache.keys();
+        for (const key of keys.slice(0, Math.max(0, keys.length - MAX_DATA_ENTRIES))) await cache.delete(key);
+    });
+}
+async function dataFallback(request: Request): Promise<Response | undefined> {
+    try {
+        const retained = await (await caches.open(dataName)).match(request);
+        if (retained) return retained;
+    } catch { /* Data storage failure must not hide a usable shell fallback. */ }
+    try { return await findStatic(request); } catch { return undefined; }
 }
 async function networkFirst(request: Request, background: (task: Promise<void>) => void): Promise<Response> {
-    const cache = await caches.open(dataName);
+    const ticket = beginData(request);
+    let saving = false;
     const controller = new AbortController();
     const timeout = setTimeout(() => { controller.abort(); }, 8000);
     const abort = (): void => { controller.abort(); };
@@ -146,17 +186,22 @@ async function networkFirst(request: Request, background: (task: Promise<void>) 
     try {
         const response = await fetch(request, { cache: 'no-store', signal: controller.signal });
         if (response.status >= 500) {
-            const fallback = await cache.match(request) ?? await findStatic(request);
+            const fallback = await dataFallback(request);
             if (fallback) return fallback;
         }
-        if (response.status === 404 || response.status === 410) await cache.delete(request);
+        if (response.status === 404 || response.status === 410) await mutateData(ticket, async () => {
+            const cache = await caches.open(dataName);
+            if (ticket.current()) await cache.delete(request);
+        }).catch(() => undefined);
         // 応答本文をページへ直ちに渡し、上限付き保存だけをevent lifetime内で継続する。
-        background(cacheData(request, response).catch(() => undefined));
+        saving = true;
+        background(cacheData(request, response, ticket).catch(() => undefined).finally(() => ticket.finish()));
         return response;
     } catch {
-        return await cache.match(request) ?? await findStatic(request) ?? Response.error();
+        return await dataFallback(request) ?? Response.error();
     } finally {
         clearTimeout(timeout); request.signal.removeEventListener('abort', abort);
+        if (!saving) ticket.finish();
     }
 }
 async function route(request: Request, background: (task: Promise<void>) => void): Promise<Response> {
@@ -174,10 +219,13 @@ async function route(request: Request, background: (task: Promise<void>) => void
         if (!documentData && !knownAssets.has(canonical.href)) return await (await caches.open(shellName)).match(indexUrl, { ignoreVary: true }) ?? fetch(request);
     }
     if (!documentData) {
-        const retained = await findStatic(request);
+        const retained = await findStatic(request).catch(() => undefined);
         if (retained) return retained;
     }
     const data = documentData || (request.destination === '' && !knownAssets.has(url.href));
+    // Provenance checks explicitly request fresh, non-retained responses.
+    // Ordinary quiz/SVG fetches keep the existing network-first offline path.
+    if (data && request.cache === 'no-store') return fetch(request).catch(() => Response.error());
     if (data) return networkFirst(request, background);
     return await findStatic(request) ?? fetch(request);
 }

@@ -21,7 +21,10 @@ class MemoryCache {
     }
     put(request: Request | string, response: Response): Promise<void> {
         const actual = typeof request === 'string' ? new Request(request) : request;
-        this.entries.set(actual.url, response.clone()); this.requestHeaders.set(actual.url, new Headers(actual.headers)); return Promise.resolve();
+        const retained = response.clone();
+        // Native Cache.put atomically replaces and appends the matching entry.
+        this.entries.delete(actual.url); this.entries.set(actual.url, retained);
+        this.requestHeaders.set(actual.url, new Headers(actual.headers)); return Promise.resolve();
     }
     delete(request: Request | string): Promise<boolean> {
         const url = typeof request === 'string' ? request : request.url;
@@ -41,12 +44,15 @@ class MemoryCaches {
 }
 type Listener = (event: unknown) => void;
 type StaticFixture = Readonly<{ url: string; body: string; type: string }>;
+type TimerFixture = Readonly<{ setTimeout(callback: () => void, delay: number): number; clearTimeout(id: number): void }>;
 function isListener(value: unknown): value is Listener { return typeof value === 'function'; }
-async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = [], fetchOverride?: (request: Request | string) => Promise<Response>, notification: Readonly<{ urls?: readonly string[]; failMatch?: boolean; failPost?: boolean; hangMatch?: boolean }> = {}): Promise<Readonly<{
+type WorkerOptions = Readonly<{ urls?: readonly string[]; failMatch?: boolean; failPost?: boolean; hangMatch?: boolean; timers?: TimerFixture }>;
+async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = [], fetchOverride?: (request: Request | string) => Promise<Response>, notification: WorkerOptions = {}): Promise<Readonly<{
     caches: MemoryCaches; events: Map<string, Listener>; requests: string[];
     messages: readonly unknown[]; clientQueries: readonly unknown[];
     setOffline(value: boolean): void; setCorrupt(value: boolean): void;
     skipped(): boolean; request(request: Request): Promise<Response>; install(): Promise<void>; activate(): Promise<void>;
+    pendingData(): number;
 }>> {
     const body = '<!doctype html><title>Quiz</title>';
     const files = [{ url: '/quiz/index.html', body, type: 'text/html' }, ...extra];
@@ -57,8 +63,9 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
     const source = await readFile(new URL('../../src/service-worker.ts', import.meta.url), 'utf8');
     const diagnostic = await readFile(new URL('../../src/core/precache-diagnostic.ts', import.meta.url), 'utf8');
     const code = stripTypeScriptTypes(diagnostic).replace(/\bexport\s+/gu, '') + '\n' + stripTypeScriptTypes(source).replace(/^import .+;\r?$/gmu, '');
+    const { timers } = notification;
     const context = vm.createContext({
-        URL, Request, Response, AbortController, setTimeout, clearTimeout, crypto: webcrypto,
+        URL, Request, Response, AbortController, setTimeout: timers?.setTimeout ?? setTimeout, clearTimeout: timers?.clearTimeout ?? clearTimeout, crypto: webcrypto,
         __APP_VERSION__: version,
         __PRECACHE__: files.map(file => ({ url: file.url, size: Buffer.byteLength(file.body), sha256: createHash('sha256').update(file.body).digest('hex') })),
         caches: storage,
@@ -98,7 +105,8 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
             events.get('fetch')?.({ request, respondWith(value: Promise<Response>) { response = value; }, waitUntil(value: Promise<void>) { background = value; } });
             const result = await response; await background; return result;
         },
-        install() { return lifetime('install'); }, activate() { return lifetime('activate'); }
+        install() { return lifetime('install'); }, activate() { return lifetime('activate'); },
+        pendingData() { const count: unknown = vm.runInContext('dataTickets.size', context); if (typeof count !== 'number') throw new Error('counter'); return count; }
     };
 }
 
@@ -337,6 +345,52 @@ await test('他originやscope外のHTML navigationをローカルindex/共有HTM
     }
 });
 
+await test('出典照合のno-store API/rawは32枠を使わず通常題庫とSVGのofflineを保持する', async () => {
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], request => {
+        const url = typeof request === 'string' ? request : request.url;
+        return Promise.resolve(new Response(url.endsWith('.svg') ? '<svg/>' : '{"retained":true}',
+            { headers: { 'Content-Type': url.endsWith('.svg') ? 'image/svg+xml' : 'application/json' } }));
+    });
+    for (let index = 0; index < 31; index++) await worker.request(new Request(`https://arbitrary.test/quiz/${index}.json`));
+    const svg = new Request('https://arbitrary.test/diagram.svg'); await worker.request(svg);
+    const data = [...worker.caches.values.values()].at(0); assert.ok(data);
+    const before = (await data.keys()).map(request => request.url);
+    for (const url of ['https://api.github.com/repos/example/repo/commits?per_page=1', `https://raw.githubusercontent.com/example/repo/${'a'.repeat(40)}/quiz.json`]) {
+        assert.equal((await worker.request(new Request(url, { cache: 'no-store' }))).status, 200);
+    }
+    assert.deepEqual((await data.keys()).map(request => request.url), before);
+    const offline = await workerHarness('v1', worker.caches); offline.setOffline(true);
+    assert.equal(await (await offline.request(new Request(before[0] ?? 'https://arbitrary.test/missing'))).text(), '{"retained":true}');
+    assert.equal(await (await offline.request(svg)).text(), '<svg/>');
+    assert.equal((await offline.request(new Request(before[0] ?? 'https://arbitrary.test/missing', { cache: 'no-store' }))).type, 'error');
+});
+
+await test('put失敗でも前回の有効dataを失わず、成功時だけ内容を置き換える', async () => {
+    let revision = 1;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => Promise.resolve(new Response(JSON.stringify({ revision }), { headers: { 'Content-Type': 'application/json' } })));
+    const request = new Request('https://arbitrary.test/replacement.json'); await worker.request(request);
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    const put = cache.put.bind(cache);
+    cache.put = () => Promise.reject(new DOMException('injected quota failure', 'QuotaExceededError'));
+    revision = 2;
+    assert.equal(await (await worker.request(request)).text(), '{"revision":2}');
+    assert.equal(await (await cache.match(request))?.text(), '{"revision":1}');
+    cache.put = put;
+    await worker.request(request);
+    assert.equal(await (await cache.match(request))?.text(), '{"revision":2}');
+});
+
+await test('put単独の置換でも更新した題庫を末尾として32枠の削除対象から保護する', async () => {
+    const worker = await workerHarness();
+    for (let index = 0; index < 32; index++) await worker.request(new Request(`https://arbitrary.test/${index}.json`));
+    await worker.request(new Request('https://arbitrary.test/0.json'));
+    await worker.request(new Request('https://arbitrary.test/32.json'));
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    assert.ok(await cache.match('https://arbitrary.test/0.json'));
+    assert.equal(await cache.match('https://arbitrary.test/1.json'), undefined);
+    assert.equal((await cache.keys()).length, 32);
+});
+
 await test('既知共有HTMLのcurrent cacheが失われてもindexや旧版headで成功を偽装しない', async () => {
     const storage = new MemoryCaches();
     const old = await storage.open('quiz-web:%2Fquiz%2F:static:old');
@@ -347,4 +401,135 @@ await test('既知共有HTMLのcurrent cacheが失われてもindexや旧版head
     await current.delete('https://example.test/quiz/share/data/sample/math-v3.html');
     worker.setOffline(true);
     await assert.rejects(worker.request(navigation('https://example.test/quiz/share/data/sample/math-v3.html?scope=math')), /offline/u);
+});
+
+function dispatchData(worker: Awaited<ReturnType<typeof workerHarness>>, request: Request) {
+    let response = Promise.resolve(Response.error()); let finished = Promise.resolve();
+    worker.events.get('fetch')?.({ request, respondWith(value: Promise<Response>) { response = value; }, waitUntil(value: Promise<void>) { finished = value; } });
+    return { response, finished };
+}
+
+for (const later of [200, 404, 410, 500]) await test(`遅い旧bodyより後の${later}を優先し、旧body読了を待たず応答する`, async () => {
+    let mode: 'seed' | 'slow' | 'later' = 'seed'; let release = (): void => undefined;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => {
+        if (mode === 'slow') return Promise.resolve(new Response(new ReadableStream<Uint8Array>({ start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"old":true}')); release = () => controller.close();
+        } }), { headers: { 'Content-Type': 'application/json' } }));
+        return Promise.resolve(new Response(mode === 'seed' ? '{"seed":true}' : '{"new":true}',
+            { status: mode === 'seed' ? 200 : later, headers: { 'Content-Type': 'application/json' } }));
+    });
+    const request = new Request('https://arbitrary.test/race.json'); await worker.request(request);
+    mode = 'slow'; const slow = dispatchData(worker, request); assert.equal((await slow.response).status, 200);
+    mode = 'later'; const response = await worker.request(request);
+    assert.equal(response.status, later === 500 ? 200 : later);
+    release(); await slow.finished;
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    const retained = await cache.match(request);
+    if (later === 404 || later === 410) assert.equal(retained, undefined);
+    else assert.equal(await retained?.text(), later === 500 ? '{"seed":true}' : '{"new":true}');
+    assert.equal(worker.pendingData(), 0);
+});
+
+for (const failed of [false, true]) for (const latestStatus of [200, 404]) await test(`進行中putの${failed ? '失敗' : '成功'}後に${latestStatus}を確定し、queueを止めない`, async () => {
+    let revision = 1; let status = 200;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => Promise.resolve(new Response(JSON.stringify({ revision }), { status, headers: { 'Content-Type': 'application/json' } })));
+    const request = new Request('https://arbitrary.test/put-order.json'); await worker.request(request);
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    let release = (): void => undefined; let started = (): void => undefined;
+    const gate = new Promise<void>(resolve => { release = resolve; }); const entered = new Promise<void>(resolve => { started = resolve; });
+    const original = cache.put.bind(cache); let delayed = false;
+    cache.put = async (key, response) => {
+        if (!delayed) { delayed = true; started(); await gate; if (failed) throw new DOMException('quota', 'QuotaExceededError'); }
+        await original(key, response);
+    };
+    revision = 2; const old = dispatchData(worker, request); await entered;
+    revision = 3; status = latestStatus; const fresh = dispatchData(worker, request);
+    if (latestStatus === 200) assert.equal(await (await fresh.response).text(), '{"revision":3}');
+    else await new Promise<void>(resolve => setImmediate(resolve));
+    release(); await Promise.all([old.finished, fresh.finished]);
+    assert.equal(await (await cache.match(request))?.text(), latestStatus === 404 ? undefined : '{"revision":3}'); assert.equal(worker.pendingData(), 0);
+});
+
+await test('旧404のheader到着が新200より遅れても保存した新応答を削除しない', async () => {
+    let mode: 'seed' | 'old' | 'new' = 'seed'; let release = (): void => undefined;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => {
+        if (mode === 'old') return new Promise<Response>(resolve => { release = () => resolve(new Response('{}', { status: 404 })); });
+        return Promise.resolve(new Response(JSON.stringify({ mode }), { headers: { 'Content-Type': 'application/json' } }));
+    });
+    const request = new Request('https://arbitrary.test/header-order.json'); await worker.request(request);
+    mode = 'old'; const old = dispatchData(worker, request); await new Promise<void>(resolve => setImmediate(resolve));
+    mode = 'new'; await worker.request(request); release(); await old.finished;
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    assert.equal(await (await cache.match(request))?.text(), '{"mode":"new"}'); assert.equal(worker.pendingData(), 0);
+});
+
+await test('完了しない取得でも追跡URLは128件以下で、lease後の後着応答を保存しない', async () => {
+    let nextTimer = 0; const callbacks = new Map<number, Readonly<{ callback: () => void; delay: number }>>();
+    const timers: TimerFixture = { setTimeout(callback, delay) { const id = ++nextTimer; callbacks.set(id, { callback, delay }); return id; }, clearTimeout(id) { callbacks.delete(id); } };
+    const releases: Array<() => void> = [];
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => new Promise<Response>(resolve => {
+        releases.push(() => resolve(new Response('{"late":true}', { headers: { 'Content-Type': 'application/json' } })));
+    }), { timers });
+    const pending = Array.from({ length: 140 }, (_, index) => dispatchData(worker, new Request(`https://arbitrary.test/pending/${index}.json`)));
+    assert.equal(worker.pendingData(), 128);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(releases.length, 140);
+    for (const timer of [...callbacks.values()]) if (timer.delay === 20_000) timer.callback();
+    assert.equal(worker.pendingData(), 0);
+    for (const release of releases) release();
+    await Promise.all(pending.map(item => item.finished));
+    assert.equal([...worker.caches.values.values()].flatMap(cache => [...cache.entries]).length, 0);
+    assert.equal(callbacks.size, 0);
+});
+
+await test('data cacheのopen失敗より先にHTTPを取得し、成功応答を返す', async () => {
+    const storage = new MemoryCaches(); const events: string[] = [];
+    const open = storage.open.bind(storage);
+    storage.open = name => { if (name.endsWith(':data:v1')) { events.push('cache'); return Promise.reject(new Error('cache unavailable')); } return open(name); };
+    const worker = await workerHarness('v1', storage, true, [], () => { events.push('http'); return Promise.resolve(new Response('{"live":true}', { headers: { 'Content-Type': 'application/json' } })); });
+    const response = await worker.request(new Request('https://arbitrary.test/live.json'));
+    assert.equal(await response.text(), '{"live":true}'); assert.equal(events[0], 'http'); assert.equal(worker.pendingData(), 0);
+});
+
+for (const status of [404, 410]) await test(`delete失敗を${status}のHTTP応答から分離し旧200へ置き換えない`, async () => {
+    let current = 200;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => Promise.resolve(new Response('wire', { status: current, headers: { 'Content-Type': 'application/json' } })));
+    const request = new Request('https://arbitrary.test/deleted.json'); await worker.request(request);
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    cache.delete = () => Promise.reject(new Error('cache delete unavailable'));
+    current = status;
+    assert.equal((await worker.request(request)).status, status); assert.equal(worker.pendingData(), 0);
+});
+
+for (const failure of ['open', 'match'] as const) await test(`data ${failure}失敗時も5xxとofflineで静的fallbackを使う`, async () => {
+    const storage = new MemoryCaches(); let unavailable = false;
+    const worker = await workerHarness('v1', storage, true, [], () => unavailable ? Promise.reject(new Error('offline')) : Promise.resolve(new Response('unavailable', { status: 503 })));
+    const request = new Request('https://example.test/quiz/bundled.json');
+    await (await storage.open('quiz-web:%2Fquiz%2F:static:v1')).put(request, new Response('{"bundled":true}', { headers: { 'Content-Type': 'application/json' } }));
+    const data = await storage.open('quiz-web:%2Fquiz%2F:data:v1'); const open = storage.open.bind(storage);
+    if (failure === 'open') storage.open = name => name.endsWith(':data:v1') ? Promise.reject(new Error('data unavailable')) : open(name);
+    else data.match = () => Promise.reject(new Error('data match unavailable'));
+    assert.equal(await (await worker.request(request)).text(), '{"bundled":true}');
+    unavailable = true;
+    assert.equal(await (await worker.request(request)).text(), '{"bundled":true}');
+    assert.equal(worker.pendingData(), 0);
+});
+
+await test('全cache障害でも5xxは元のHTTPを返し、offlineは一回の取得失敗で終える', async () => {
+    const storage = new MemoryCaches(); storage.open = () => Promise.reject(new Error('all caches unavailable'));
+    let offline = false; let calls = 0;
+    const worker = await workerHarness('v1', storage, true, [], () => { calls++; return offline ? Promise.reject(new Error('offline')) : Promise.resolve(new Response('server down', { status: 503 })); });
+    const request = new Request('https://arbitrary.test/failure.json');
+    assert.equal((await worker.request(request)).status, 503); assert.equal(calls, 1);
+    offline = true;
+    assert.equal((await worker.request(request)).type, 'error'); assert.equal(calls, 2); assert.equal(worker.pendingData(), 0);
+});
+
+await test('拡張子なしdataはstatic lookup失敗後もdata fallbackを使う', async () => {
+    const storage = new MemoryCaches(); const request = new Request('https://arbitrary.test/api/resource');
+    await (await storage.open('quiz-web:%2Fquiz%2F:data:v1')).put(request, new Response('{"data":true}'));
+    const open = storage.open.bind(storage);
+    storage.open = name => name.includes(':static:') ? Promise.reject(new Error('shell unavailable')) : open(name);
+    const worker = await workerHarness('v1', storage, true, [], () => Promise.resolve(new Response('down', { status: 503 })));
+    assert.equal(await (await worker.request(request)).text(), '{"data":true}');
 });
