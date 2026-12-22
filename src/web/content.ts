@@ -1,5 +1,4 @@
-import katex from 'katex';
-import 'katex/dist/katex.min.css';
+import { renderMath } from './math.ts';
 import './rich-text.css';
 import { parseContentToSegments, plainText } from '../core/content.ts';
 import type { ContentSegment } from '../core/content.ts';
@@ -28,7 +27,7 @@ function appendSegments(parent: HTMLElement, segments: readonly ContentSegment[]
             case 'Math': {
                 const span = document.createElement('span');
                 span.className = 'math';
-                katex.render(segment.tex, span, { throwOnError: false, trust: false, strict: 'warn', maxExpand: 1000, displayMode: segment.display });
+                renderMath(segment.tex, span, segment.display);
                 parent.append(span);
                 break;
             }
@@ -194,7 +193,7 @@ export function renderTokens(tokens: readonly Token[], row: Row = DEFAULT_ROW, c
                 wrapper.append(ruby);
                 break;
             }
-            case 'katex': katex.render(sourceText(token.source, row), wrapper, { throwOnError: false, trust: false, maxExpand: 1000 }); break;
+            case 'katex': renderMath(sourceText(token.source, row), wrapper); break;
             case 'hide': {
                 if (token.display === 'none') continue;
                 wrapper.classList.add('answer-blank');
