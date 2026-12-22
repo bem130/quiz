@@ -2,7 +2,7 @@
 
 ## 対象と変更
 
-基準は `f8daa43`（#126と#131統合後）である。物理IndexedDBのversionは2を維持する。`doc/session-replay-validation.md` の回答保存時の再利用に続き、履歴をまとめて読む経路を調べた。別worktreeの `ea79b03` の履歴index調査も参照した。
+基準は `f8daa43`（#126と#131統合後）である。IndexedDBのバージョンは2を維持する。[回答保存時の再利用](session-replay-validation.md)に続き、履歴をまとめて読む経路を調べた。[セッション終了時の履歴索引の調査](session-history-review.md)は #131 統合前の別の測定である。
 
 `isStoreRecord` はsessionsの場合だけ `ReplayValidationCache` を生成する実装に既に変わっている。attemptsの検証が毎回このcacheを生成する問題は基準版にはない。一方、`readAll('sessions')` のguard未指定経路では、レコードごとに新cacheを生成していた。同じ題庫snapshotを持つ履歴でもcanonical JSONの検証、parse、全出題候補の準備を繰り返す。
 
