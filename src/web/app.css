@@ -45,6 +45,18 @@ h1 { font-size: 1.5rem; } h2 { font-size: 1.3rem; }
 .settings-selects { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .5rem; }
 .settings-selects select { flex: 1 1 9rem; min-width: 0; margin: 0; }
 .menu-widgets { flex: 0 0 auto; max-height: 34%; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); grid-auto-rows: max-content; gap: 1rem; margin-bottom: 1rem; }
+.menu-widget-disclosure { flex: 0 0 auto; min-width: 0; border: 0; margin: 0 0 .5rem; padding: 0; }
+.menu-widget-disclosure > summary { min-height: 44px; padding: .5rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--surface); }
+.menu-widget-disclosure .menu-widgets { max-height: 30dvh; margin-bottom: 0; }
+.menu-quick-actions, .menu-compact-navigation { display: none; }
+.menu-controls-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+@media (max-width: 900px), (max-aspect-ratio: 1/1) {
+    .menu-widget-disclosure[open] .menu-widgets { margin-top: .5rem; max-height: 24dvh; }
+    .menu-quick-actions { display: flex; flex: 0 0 auto; align-items: center; gap: .5rem; margin-bottom: .5rem; }
+    .menu-quick-actions p { flex: 1 1 auto; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+    .menu-quick-actions button { flex: 0 0 auto; margin: 0; }
+    .menu-compact-navigation { display: inline-block; }
+}
 .widget h2 { margin-top: 0; font-size: 1.1rem; }
 .widget-entries { display: flex; flex-direction: column; gap: .5rem; }
 .widget-entry { display: block; width: 100%; text-align: left; margin: 0; }
