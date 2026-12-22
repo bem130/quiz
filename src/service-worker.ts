@@ -64,7 +64,9 @@ async function install(): Promise<void> {
             stage = 'fetch'; status = 0;
             const url = new URL(asset.url, scope);
             assetPath = url.origin === scope.origin && url.pathname.startsWith(scope.pathname) ? url.pathname.slice(scope.pathname.length) : '';
-            const request = new Request(new URL(asset.url, scope), { cache: 'reload', credentials: 'same-origin' });
+            // 画面で取得済みのフォントなどはHTTPキャッシュを再検証し、変更がなければ本文を再利用する。
+            // 304でもfetchが返す本文とMIMEを新しいmanifestに対して毎回検査する。
+            const request = new Request(url, { cache: 'no-cache', credentials: 'same-origin' });
             const response = await fetch(request);
             stage = 'http'; status = response.status;
             if (!response.ok || response.type === 'opaque') throw new Error(`Precache HTTP error: ${asset.url}`);
