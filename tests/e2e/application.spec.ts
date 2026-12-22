@@ -128,9 +128,11 @@ test('clean起動のサンプルから範囲を絞り、少数題庫の枯渇・
     await page.getByRole('button', { name: '結果JSONをコピー', exact: true }).click();
     await expect(page.getByRole('status')).toHaveText('結果をコピーした。');
     const copied: unknown = JSON.parse(await page.evaluate(() => window.applicationTest.copied));
-    assert.ok(typeof copied === 'object' && copied !== null && 'summary' in copied && 'history' in copied);
-    assert.ok(Array.isArray(copied.history));
-    expect(copied.history).toHaveLength(4);
+    assert.ok(typeof copied === 'object' && copied !== null && 'answers' in copied);
+    assert.ok(Array.isArray(copied.answers));
+    expect(copied).toMatchObject({ format: 'quiz-result', version: 2 });
+    expect(copied.answers).toHaveLength(4);
+    expect(copied).not.toHaveProperty('history'); expect(copied).not.toHaveProperty('replay');
     const first = await records(page, 'attempts');
     expect(first).toHaveLength(4);
     expect(new Set(first.map((attempt) => attempt.questionId)).size).toBe(4);

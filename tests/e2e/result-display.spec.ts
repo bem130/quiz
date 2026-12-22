@@ -31,7 +31,14 @@ test('誤答と分からないの近い選択・スキップは区別して表�
     await expect(page.locator('.app-view main')).toContainText('正答 0 / 回答 3'); await expect(page.locator('.app-view main')).toContainText('分からない 2件');
     await expect(page.locator('.result-item').nth(1)).toContainText('近いと思った選択肢（正誤判定なし）:');
     await page.getByRole('button', { name: '結果JSONをコピー', exact: true }).click(); const copy = await page.evaluate(() => window.resultDisplayCopy);
-    expect(copy).toContain('"result": "wrong"'); expect(copy.match(/"result": "idk"/gu)).toHaveLength(2); expect(copy).toContain('"nearestOptionId"');
+    expect(copy).toContain('"result": "wrong"'); expect(copy.match(/"result": "idk"/gu)).toHaveLength(2);
+    const data: unknown = JSON.parse(copy);
+    expect(data).toMatchObject({ format: 'quiz-result', version: 2, answers: [
+        { result: 'wrong', selected: expect.any(Number), nearby: null },
+        { result: 'idk', selected: null, nearby: expect.any(Number) },
+        { result: 'idk', selected: null, nearby: null },
+    ] });
+    expect(copy).not.toContain('nearestOptionId');
     expect(copy).not.toContain('指定した問題数に到達');
 });
 
