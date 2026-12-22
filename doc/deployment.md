@@ -27,6 +27,12 @@ npm run preview
 
 型検査、lint、core テスト、静的ビルド、実ブラウザ、モバイル実機、OGP の PHP/GD 環境を別々の証拠として記録する。ローカル build 成功は GitHub Actions、GitHub Pages、実機での動作確認を意味しない。
 
+### CI のブラウザー環境
+
+Check の `check` と Publish Pages の `build` は同じ [Playwright 公式イメージ](https://playwright.dev/docs/docker)を使う。Chromium、Firefox、WebKit と OS 側の依存パッケージを含むイメージを一度取得し、各ジョブでの apt による個別の導入を省く。Node.js と npm 依存は引き続き固定版を使う。アプリの公開物にコンテナやテスト用のブラウザーは含まれない。
+
+`@playwright/test` を更新する際は、lockfile と同じ版の `mcr.microsoft.com/playwright:v<版>-noble` のダイジェストを確認し、`.github/workflows/check.yml` と `.github/workflows/pages.yml` の参照と版コメントを一緒に更新する。タグは確認に使い、実行時にはダイジェストで指定する。テストと公開のジョブは分離し、公開権限は従来どおり deploy ジョブに限る。
+
 ## 静的データと成果物
 
 `public/entry.json` を問題一覧の正本とする。初期一覧には `data/sample/math-v3.json`、`data/sample/multi-answer-v3.json`、`data/sample/svg-v3.json` を含める。ビルドでは各参照を解決し、strict JSON、v3 schema、識別子、参照の整合性を検証してからコピーする。
