@@ -124,7 +124,7 @@ test('clean起動のサンプルから範囲を絞り、少数題庫の枯渇・
         await page.getByRole('button', { name: '次の問題', exact: true }).click();
     }
     await expect(page.getByRole('heading', { name: '結果', exact: true })).toBeVisible();
-    await expect(page.getByText('終了理由: exhausted', { exact: true })).toBeVisible();
+    await expect(page.getByText('終了理由: 今回の出題候補を使い切った', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: '結果JSONをコピー', exact: true }).click();
     await expect(page.getByRole('status')).toHaveText('結果をコピーした。');
     const copied: unknown = JSON.parse(await page.evaluate(() => window.applicationTest.copied));
