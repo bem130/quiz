@@ -162,3 +162,6 @@ pre { overflow: auto; max-width: 100%; white-space: pre-wrap; overflow-wrap: any
 @media (max-width: 760px) { .panel { padding: .75rem; } #app { padding: .5rem; } }
 @media (max-width: 390px) { .choices { grid-template-columns: minmax(0, 1fr); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; } button:active { transform: none; } }
+.result-list-progress { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.result-list-progress button { min-height: 44px; }
+.result-list-progress button[aria-disabled="true"] { opacity: .7; cursor: default; }
