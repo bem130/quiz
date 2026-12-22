@@ -136,6 +136,12 @@ export async function mountDraftEditor(
     let navigationTail: Promise<void> = Promise.resolve();
     let index: SourceIndex = { ranges: new Map(), strings: [] };
     let parsed: Option<QuizFile> = none;
+    let indexedText = '';
+    let previewDirty = true;
+    let jsonDirty = true;
+    let rowRanges: ReadonlyArray<Readonly<{ range: SourceRange; row: number }>> = [];
+    let jsonSources: ReadonlyArray<Readonly<{ range: SourceRange; node: HTMLElement }>> = [];
+    let currentJsonSource: Option<HTMLElement> = none;
     const collapsedFolders = new Set<string>();
     const section = document.createElement('section'); section.className = 'draft-editor';
     const heading = document.createElement('h2'); heading.textContent = 'ローカル問題の編集';
@@ -245,19 +251,40 @@ export async function mountDraftEditor(
         }
         editor.decorate(next);
     };
+    // カーソル移動では構文・数式のDOMを作り直さず、現在位置の強調だけを移す。
+    const updateJsonCursor = (): void => {
+        const cursor = editor.getOffset();
+        let low = 0; let high = jsonSources.length;
+        while (low < high) {
+            const middle = Math.floor((low + high) / 2); const source = jsonSources.at(middle);
+            if (source === undefined) break;
+            if (source.range.end < cursor) low = middle + 1; else high = middle;
+        }
+        const source = jsonSources.at(low);
+        const next = source !== undefined && source.range.start <= cursor && cursor <= source.range.end ? some(source.node) : none;
+        if (currentJsonSource.kind === 'some' && (next.kind === 'none' || next.value !== currentJsonSource.value)) currentJsonSource.value.classList.remove('json-current');
+        if (next.kind === 'some') next.value.classList.add('json-current');
+        currentJsonSource = next;
+    };
     const renderJson = (): void => {
+        if (jsonPreview.hidden) return;
+        if (!jsonDirty) { updateJsonCursor(); return; }
+        jsonDirty = false; jsonSources = []; currentJsonSource = none;
         if (active.kind === 'none') { jsonPreview.replaceChildren(); return; }
-        const text = active.value.text; const cursor = editor.getOffset();
+        const text = indexedText;
         const fragment = document.createDocumentFragment(); let offset = 0;
+        const sources: Array<Readonly<{ range: SourceRange; node: HTMLElement }>> = [];
         for (const source of index.strings) {
             fragment.append(text.slice(offset, source.range.start), '"');
             const span = richText(source.value); span.classList.add('source-preview');
-            if (source.range.start <= cursor && cursor <= source.range.end) span.classList.add('json-current');
+            sources.push({ range: source.range, node: span });
             span.addEventListener('click', () => jump(source.range)); fragment.append(span, '"'); offset = source.range.end;
         }
-        fragment.append(text.slice(offset)); jsonPreview.replaceChildren(fragment);
+        fragment.append(text.slice(offset)); jsonPreview.replaceChildren(fragment); jsonSources = sources; updateJsonCursor();
     };
     const renderPreview = (): void => {
+        if (preview.hidden || !previewDirty) return;
+        previewDirty = false;
         generation += 1; const current = generation;
         preview.replaceChildren();
         if (parsed.kind === 'none') return;
@@ -291,11 +318,15 @@ export async function mountDraftEditor(
         }
     };
     const validate = (): void => {
+        previewDirty = true; jsonDirty = true; rowRanges = [];
+        jsonSources = []; currentJsonSource = none; jsonPreview.replaceChildren();
         if (active.kind === 'none') { parsed = none; preview.replaceChildren(); jsonPreview.replaceChildren(); diagnostic.textContent = 'ファイルを作成または選択する。'; return; }
         const text = active.value.text;
-        try { const unknown: unknown = JSON.parse(text); void unknown; index = sourceIndex(text); }
-        catch { index = { ranges: new Map(), strings: [] }; }
+        indexedText = text;
         const result = parseQuizJson(text);
+        // schema検証のstrict JSON判定を再利用し、全文をもう一度JSON.parseしない。
+        try { index = !result.ok && result.error.code === 'invalid-json' ? { ranges: new Map(), strings: [] } : sourceIndex(text); }
+        catch { index = { ranges: new Map(), strings: [] }; }
         if (!result.ok) {
             parsed = none; generation += 1; preview.replaceChildren();
             diagnostic.textContent = `検証エラー: ${result.error.code} ${result.error.path} ${result.error.detail}`;
@@ -309,6 +340,9 @@ export async function mountDraftEditor(
             rowSelect.value = result.value.table.at(Number(oldRow)) === undefined ? '0' : oldRow || '0';
             patternSelect.replaceChildren(new Option('すべて', 'all'), ...result.value.patterns.map((pattern) => new Option(plainText(pattern.label), pattern.id)));
             patternSelect.value = result.value.patterns.some((pattern) => pattern.id === oldPattern) ? oldPattern : 'all';
+            rowRanges = result.value.table.flatMap((_, row) => {
+                const range = index.ranges.get(`$.table[${row}]`); return range === undefined ? [] : [{ range, row }];
+            });
             renderPreview();
         }
         decorate(); renderJson();
@@ -525,15 +559,19 @@ export async function mountDraftEditor(
     const compositionStarted = (): void => { composing = true; stopTimer(); stopParseTimer(); updateControls(); };
     const compositionEnded = (): void => { composing = false; updateControls(); validate(); scheduleSave(); };
     const cursorChanged = (): void => {
-        if (parsed.kind === 'none') return;
+        if (parsed.kind === 'none' || active.kind === 'none' || active.value.text !== indexedText || composing) return;
         const offset = editor.getOffset();
-        for (let row = 0; row < parsed.value.table.length; row += 1) {
-            const range = index.ranges.get(`$.table[${row}]`);
-            if (range !== undefined && range.start <= offset && offset < range.end && rowSelect.value !== String(row)) {
-                rowSelect.value = String(row); renderPreview(); break;
-            }
+        let low = 0; let high = rowRanges.length;
+        while (low < high) {
+            const middle = Math.floor((low + high) / 2); const candidate = rowRanges.at(middle);
+            if (candidate === undefined) break;
+            if (candidate.range.end <= offset) low = middle + 1; else high = middle;
         }
-        if (!jsonPreview.hidden) renderJson();
+        const candidate = rowRanges.at(low);
+        if (candidate !== undefined && candidate.range.start <= offset && offset < candidate.range.end && rowSelect.value !== String(candidate.row)) {
+            rowSelect.value = String(candidate.row); previewDirty = true; renderPreview();
+        }
+        if (!jsonPreview.hidden) updateJsonCursor();
     };
     const wireInput = (): void => {
         subscriptions = [editor.onChange(changed), editor.onCompositionStart(compositionStarted), editor.onCompositionEnd(compositionEnded), editor.onCursor(cursorChanged)];
@@ -564,9 +602,11 @@ export async function mountDraftEditor(
         if (mode !== 'native' && mode !== 'advanced') return;
         navigate(() => switchInput(mode));
     });
-    rowSelect.addEventListener('change', renderPreview); patternSelect.addEventListener('change', renderPreview);
-    renderedTab.addEventListener('click', () => { preview.hidden = false; jsonPreview.hidden = true; renderedTab.setAttribute('aria-pressed', 'true'); jsonTab.setAttribute('aria-pressed', 'false'); renderPreview(); });
-    jsonTab.addEventListener('click', () => { preview.hidden = true; jsonPreview.hidden = false; renderedTab.setAttribute('aria-pressed', 'false'); jsonTab.setAttribute('aria-pressed', 'true'); renderJson(); });
+    const selectPreview = (): void => { previewDirty = true; renderPreview(); };
+    rowSelect.addEventListener('change', selectPreview); patternSelect.addEventListener('change', selectPreview);
+    const validatePending = (): void => { if (!composing && active.kind === 'some' && active.value.text !== indexedText) { stopParseTimer(); validate(); } };
+    renderedTab.addEventListener('click', () => { preview.hidden = false; jsonPreview.hidden = true; renderedTab.setAttribute('aria-pressed', 'true'); jsonTab.setAttribute('aria-pressed', 'false'); validatePending(); renderPreview(); });
+    jsonTab.addEventListener('click', () => { preview.hidden = true; jsonPreview.hidden = false; renderedTab.setAttribute('aria-pressed', 'false'); jsonTab.setAttribute('aria-pressed', 'true'); validatePending(); renderJson(); });
     openButton.addEventListener('click', () => { const path = normalizePath(pathInput.value, false); if (path.ok) navigate(() => openDraft(path.value)); else report(path.error); });
     newButton.addEventListener('click', () => navigate(() => createEntry(false)));
     folderButton.addEventListener('click', () => navigate(() => createEntry(true)));
