@@ -26,7 +26,7 @@ import { currentPublishedPage, publishedPages } from './published-sharing.ts';
 import type { PublishedPages } from './published-sharing.ts';
 import { clearAppCache } from './cache-reset.ts';
 import { captureMenuUi, restoreMenuUi } from './menu-ui-state.ts';
-import { checkpointMenuReload, clearMenuReload, readMenuReload, restoreMenuReload } from './menu-reload.ts';
+import { checkpointMenuReload, clearMenuReload, menuReloadSelection, readMenuReload, restoreMenuReload } from './menu-reload.ts';
 import { installTouchActivationGuard } from './touch-activation.ts';
 import { finishReasonLabel, resultLabel } from './result-labels.ts';
 import { buildCompactResult, formatCompactResult } from '../core/compact-result.ts';
@@ -114,6 +114,7 @@ export class QuizApplication {
     private pendingMenuRender = false;
     private discardMenuUi = false;
     private menuReloadReady = false;
+    private menuSelectionChanged = false;
     private menuReloadCleanup: (() => void) | null = null;
     private menuPatternCounts = new Map<string, number>();
     private readonly resultProvenance = createResultProvenanceResolver();
@@ -178,6 +179,7 @@ export class QuizApplication {
         const incoming = new URL(location.href);
         const menuReload = readMenuReload(history.state, incoming.href);
         this.menuReloadReady = false;
+        this.menuSelectionChanged = false;
         let menuReloadInteracted = false;
         const incomingScope = incoming.searchParams.get('scope');
         const incomingEntries = sharedEntries(incoming.searchParams, document.baseURI);
@@ -260,6 +262,10 @@ export class QuizApplication {
                 this.state = { ...this.state, selected: scope.value.value };
                 const url = new URL(location.href); url.searchParams.set('scope', JSON.stringify(scope.value.value)); history.replaceState(null, '', url);
             } else if (page.kind === 'none' && receivedShared) this.state = { ...this.state, selected: [...received].filter(id => valid.has(id)) };
+            if (registry.ok && incomingEntries.ok && scope.ok && incomingScope === null && page.kind === 'none' && !menuReloadInteracted) {
+                const selected = menuReloadSelection(menuReload, this.state.data.userId, valid);
+                if (selected !== null) { this.state = { ...this.state, selected }; this.menuSelectionChanged = true; }
+            }
             this.render();
         }
         if (this.state.kind === 'ready' && this.state.screen.kind === 'menu') {
@@ -279,7 +285,7 @@ export class QuizApplication {
         if (!this.menuReloadReady) return;
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu') { clearMenuReload(); return; }
         if (this.busy || this.replacingPreferences || this.discardMenuUi) return;
-        checkpointMenuReload(this.view, location.href, this.state.data.userId);
+        checkpointMenuReload(this.view, location.href, this.state.data.userId, this.menuSelectionChanged ? this.state.selected : undefined);
     }
 
     private async readData(): Promise<Result<Data, string>> {
@@ -376,7 +382,7 @@ export class QuizApplication {
         const result = await this.readData();
         if (!result.ok) { this.inform(result.error); return; }
         if (this.state.kind !== 'ready') return;
-        if (this.state.data.userId !== result.value.userId) { this.discardMenuUi = true; clearMenuReload(); }
+        if (this.state.data.userId !== result.value.userId) { this.discardMenuUi = true; this.menuSelectionChanged = false; clearMenuReload(); }
         const valid = new Set(result.value.packages.flatMap((item) => item.prepared.candidates.map((candidate) => candidate.patternId)));
         this.state = { ...this.state, data: result.value, selected: this.state.selected.filter((id) => valid.has(id)) };
         if (this.state.screen.kind !== 'editor') this.render();
@@ -463,7 +469,10 @@ export class QuizApplication {
                 for (const candidate of item.prepared.candidates) patterns.add(candidate.patternId);
             }
             const selected = [...patterns];
-            if (this.state.kind === 'ready' && (intent === 'manual' || (intent !== 'shared' && !this.state.selected.length)) && (selected.length > 0 || errors.length === 0)) this.state = { ...this.state, selected };
+            const scopeInput = this.menuReloadReady ? new URL(location.href).searchParams.get('scope') : null;
+            const currentScope = scopeInput === null ? null : sharedScope(scopeInput, new Set(this.state.data.packages.flatMap(item => item.prepared.candidates.map(candidate => candidate.patternId))));
+            const keepsScope = currentScope?.ok === true && currentScope.value.kind === 'some';
+            if (this.state.kind === 'ready' && (intent === 'manual' || (intent !== 'shared' && !this.state.selected.length && !this.menuSelectionChanged && !keepsScope)) && (selected.length > 0 || errors.length === 0)) this.state = { ...this.state, selected };
             if (intent === 'manual' && (selected.length > 0 || errors.length === 0)) {
                 this.sharedInputError = none;
                 const shared = new URL(location.href);
@@ -604,6 +613,7 @@ export class QuizApplication {
     private setMenuSelection(selected: readonly PatternId[]): void {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.busy) return;
         this.state = { ...this.state, selected: [...new Set(selected)] };
+        this.menuSelectionChanged = true;
         const ids = new Set<string>(this.state.selected);
         for (const input of this.view.querySelectorAll('input[data-pattern-id]')) if (input instanceof HTMLInputElement) input.checked = ids.has(input.dataset['patternId'] ?? '');
         const capacity = this.state.selected.reduce((sum, id) => sum + (this.menuPatternCounts.get(id) ?? 0), 0);
@@ -935,7 +945,10 @@ export class QuizApplication {
             return this.savePreferences({ ...this.state.preferences, scale });
         }));
         const url = element('input'); url.type = 'url'; url.placeholder = 'https://example.com/entry.json'; url.setAttribute('aria-label', '問題一覧のURL');
-        settings.append(url, this.button('問題一覧を読み込む', async () => { await this.loadEntry(url.value, 'manual'); }, this.busy));
+        settings.append(url, this.button('問題一覧を読み込む', async () => {
+            const loaded = await this.loadEntry(url.value, 'manual');
+            if (loaded.kind === 'some') this.menuSelectionChanged = false;
+        }, this.busy));
         for (const entry of state.data.entries) {
             const item = element('div'); item.append(element('small', entry));
             item.append(this.button('更新', async () => { await this.loadEntry(entry, 'refresh', true); }, this.busy));
@@ -992,7 +1005,7 @@ export class QuizApplication {
                 const preferences = await db.value.getSetting('preferences');
                 if (this.state.kind === 'ready' && preferences.ok) this.state = { ...this.state, preferences: preferences.value.kind === 'some' ? preferencesFrom(preferences.value.value) : DEFAULTS };
                 this.discardMenuUi = true;
-                clearMenuReload();
+                this.menuSelectionChanged = false; clearMenuReload();
                 await this.refreshData(); this.inform('バックアップを復元した。別のタブは再読み込みが必要である。');
             });
         }));
@@ -1004,7 +1017,7 @@ export class QuizApplication {
                 const cleared = await db.value.clearAll(); if (!cleared.ok) { this.inform(cleared.error.message); return; }
                 if (this.state.kind === 'ready') this.state = { ...this.state, preferences: DEFAULTS, selected: [] };
                 this.discardMenuUi = true;
-                clearMenuReload();
+                this.menuSelectionChanged = false; clearMenuReload();
                 await this.refreshData(); this.inform('新サイトの全保存データを削除した。');
             });
         }, this.busy || this.replacingPreferences));
