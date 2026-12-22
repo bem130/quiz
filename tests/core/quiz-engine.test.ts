@@ -24,6 +24,27 @@ function candidate(rows: readonly unknown[], answer: unknown = { type: 'key', fi
     return prepare(quiz).candidates;
 }
 
+await test('大poolの通常出題では同じremaining集合を二重にfilterしない', () => {
+    const count = 1000;
+    const first = candidate(Array.from({ length: count }, (_, index) => ({ id: `r${index}`, label: `Answer ${index}` }))).at(0);
+    assert.ok(first);
+    let visits = 0;
+    function tracked<T>(items: readonly T[]): readonly T[] {
+        return new Proxy(items, { get(target, key, receiver): unknown {
+            if (key === 'filter') return (predicate: (item: T, index: number, array: readonly T[]) => unknown): readonly T[] => {
+                visits += target.length;
+                return tracked(target.filter(predicate));
+            };
+            const property: unknown = Reflect.get(target, key, receiver);
+            return property;
+        } });
+    }
+    const generated = generateQuestion({ ...first, distractors: tracked(first.distractors) }, seedRandom('work-budget'));
+    assert.equal(generated.kind, 'some');
+    assert.ok(visits <= 4 * count, `visited ${visits} items`);
+    if (generated.kind === 'some') assert.equal(generated.value.question.options.length, 4);
+});
+
 await test('既存サンプルを全候補列挙し、容量と実際に生成できる題目数が一致する', () => {
     for (const [name, expected] of [['math-v3', 8], ['multi-answer-v3', 3], ['svg-v3', 6], ['standalone-choice-v3', 1]] as const) {
         const quiz = valueOf(parseQuizJson(readFileSync(new URL(`../../data/sample/${name}.json`, import.meta.url), 'utf8')));
