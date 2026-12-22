@@ -35,65 +35,29 @@ TypeScript／Web版の検証・出題の規範は [domain-contract.md](domain-co
 
 ### 1.2 ファイル種別
 
-v3 で扱う JSON ファイルは **1 種類のみ**です：
-
-* **Quiz File（単一ファイル）**
-
-  * `title`, `description`, `version`, `table`, `patterns` を持つ
-  * `imports`, `dataSets`, `questionRules`, `modes` は **廃止**
+問題を記述する **Quiz File** は `title`、`description`、`version`、`table`、`patterns` を持つ。各ファイルは単独で成立し、`imports`、`dataSets`、`questionRules`、`modes` は使用しない。
 
 ### 1.3 問題ファイル一覧とメニュー生成（v3）
 
-v3 では、**問題ファイルの選択肢をディレクトリ構造で生成**します。
-エントリ（`entry.php` / `entry.py` など）は、**問題ファイル JSON のパスのみ**を返します。
-クライアントはこのパス配列を基に木構造メニューを再帰的に組み立てます。
+複数の問題ファイルをまとめて配布する場合は、問題ファイルとは別に一覧を用意する。GitHub Pages なら、次の例を `entry.json` として問題ファイルと一緒に公開できる。
 
-#### 記述（entry から返す JSON の最小形）
-
-```jsonc
+```json
 {
   "version": 3,
   "files": [
     "./data/quizzes/biology/amino/basic.json",
     "./data/quizzes/biology/amino/advanced.json",
     "./data/quizzes/chemistry/organic.json"
-  ],
-  "editorBasePath": "/path/to/project/root",
-  "editorFileMap": {
-    "./data/quizzes/chemistry/organic.json": "/absolute/path/to/organic.json"
-  }
+  ]
 }
 ```
 
-* `files` は **Quiz File へのパス配列**です（相対パス推奨）。
-* パスは `/` 区切りで、クライアント側で OS に応じて解釈します。
-* `files` は **再帰的にディレクトリを含む**形で列挙して構いません。
-* `editorBasePath` は任意で、VSCode など外部エディタで開くための **ローカル基準パス**です。
-* `editorFileMap` は任意で、特定ファイルだけ **個別パスで上書き**したい場合のマッピングです。
+- `files` には問題ファイルのパスを重複なく列挙する。相対パスの基準は一覧を取得した最終URLである。フォルダ内を自動探索しないため、追加や改名をしたら一覧も更新する。
+- アプリとは異なるオリジンで公開する場合は、一覧とその参照先をアプリから読み取れるようCORSを設定する。例として [quiz-data の一覧](https://bem130.github.io/quiz-data/entry-v3.json) を参照できる。
+- 一覧を開くリンクは [READMEの手順](../README.md#自分の問題集を使う) で作成する。アプリが生成する共有URLには、選択した範囲も反映される。
+- ローカルのエディターとの連携に限り、任意の `editorBasePath` と一覧中の相対パスを使う。公開する一覧に個人の端末のパスを含める必要はない。`editorFileMap` は形式上読み取れるが、Web版はこの値でローカルのパスを上書きしない。[出典とローカル連携](web-tools.md)も参照する。
 
-#### 処理（メニュー生成）
-
-1. `files` の各パスを `/` で分割し、ディレクトリ階層の木を作成する。
-2. パスの末尾（ファイル名）を **ファイルノード**として木に追加する。
-3. ファイルノード配下に、その JSON の `patterns` を **葉ノード（pattern）**として追加する。
-4. ユーザーは **任意の深度のノード**を選択できる。
-
-**選択範囲の解釈：**
-
-* ディレクトリノードを選ぶ → その配下にある **全ファイルの全 pattern** を出題対象にする。
-* ファイルノードを選ぶ → そのファイルの **patterns 全体**を出題対象にする。
-* pattern ノードを選ぶ → その pattern のみを出題対象にする（最小範囲）。
-
-**複数ファイル選択時の扱い：**
-
-* pattern の識別子は **ファイル単位でスコープ**されるとみなし、`(filePath, pattern.id)` の組で扱うことを推奨します。
-* `table` は **ファイルごとに解決**し、ファイル間で混在させないことを推奨します。
-
-**表示名の推奨：**
-
-* ディレクトリノード：ディレクトリ名
-* ファイルノード：ファイル名（拡張子除去）
-* pattern ノード：`pattern.label`（未指定時は `pattern.id`）
+「フォルダから範囲を選択」で、そのフォルダ以下にある読込済みの題庫をまとめて選べる。「この題庫を選択」で1ファイル内のすべての出題パターンを選び、各チェックボックスでパターンごとに追加・解除できる。ファイル間で `pattern.id` が同じでも出題範囲は独立し、各パターンは自身のファイルの `table` を参照する。
 
 ### 1.4 パフォーマンスメモ
 
