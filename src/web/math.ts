@@ -1,5 +1,5 @@
 import katex from 'katex';
-import 'katex/dist/katex.min.css';
+import './katex.scss';
 
 const MAX_ENTRIES = 128;
 const MAX_NODES = 20_000;
