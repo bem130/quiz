@@ -34,6 +34,12 @@ textareaのAPI valueはCRLFと単独CRをLFへ正規化する。未編集の保�
 
 ## 呼び出し側との契約
 
+ソース入力欄の文字サイズは「既定」または12/14/16/18/20/24/28 CSS pxから選べる。問題プレビュー、JSONプレビュー、外側のUI倍率は変更しない。既定では標準入力が従来どおりUIのfontを継承し、Monacoは14pxを使う。選択は単一DBのsettings内`editor.fontSizePx`へ文字列として保存し、次回編集器を開く時に読む。不正値・読取失敗は既定で継続する。保存失敗は前の選択を保って別の通知欄で表示し、再選択で再試行できる。
+
+文字サイズ変更は既存textareaのfont-sizeか、[Monaco公式updateOptions](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IStandaloneCodeEditor.html#updateoptions)のfontSizeだけを更新する。入力器やmodelを作り直さず、text、dirty、選択、undoを維持する。入力方式を切り替えた時も指定値を渡す。IME中は選択欄を無効にし、既に開始した保存の完了が変換中に届いた場合は確定後まで適用を待つ。標準入力だけを使う経路ではMonacoを取得しない。草稿の保存と文字サイズの保存は独立しており、設定だけの変更で草稿をdirtyにしない。
+
+`tests/e2e/editor-font.spec.ts` は実IndexedDBで設定保存・再open・不正値・保存と読取の失敗を確認し、textareaの同一性と選択、Monacoのmodelとcaret、両方式のundo、プレビューの文字サイズ、Monaco未取得、IME合成イベント中の適用待ちを3ブラウザーで検証する。物理端末の日本語IMEは未検証である。
+
 `mountDraftEditor(host, storage, { onClose, onSaved })` は初期化結果を `Result<EditorController, EditorError>` として返す。呼び出し側は専用の host を保持し、外側のメニュー再描画で編集中 DOM を破棄しない。
 
 `EditorController.flush()` は保存 commit を待つ。`isDirty()` は保存済み text との差と IME の未確定入力を検出し、変換中にアプリ更新で再読み込みしないためにも使う。`dispose()` は timer、Monaco model、イベント購読、theme observer を破棄するため、呼び出し側は flush 成功後にだけ呼ぶ。UI の閉じる処理は flush 成功後に `onClose` を呼ぶ。`onSaved` は commit 後の通知であり、親画面の一覧や容量を再計算する契機にできる。

@@ -2,12 +2,18 @@ import type { IDisposable } from './monaco.ts';
 import type { Option } from '../core/result.ts';
 
 export type InputMode = 'native' | 'advanced';
+export const SOURCE_FONT_SIZES = [12, 14, 16, 18, 20, 24, 28] as const;
+export type SourceFontSize = 'default' | typeof SOURCE_FONT_SIZES[number];
+export function sourceFontSize(value: unknown): SourceFontSize {
+    return SOURCE_FONT_SIZES.find(size => String(size) === value) ?? 'default';
+}
 export type InputDecoration = Readonly<{ start: number; end: number; className: string }>;
 export type InputDiagnostic = Readonly<{ start: number; end: number; message: string }>;
 export type InputSurface = Readonly<{
     mode: InputMode;
     getValue(): string; setValue(text: string): void; getOffset(): number; jump(offset: number): void;
     setReadOnly(value: boolean): void; setTheme(theme: 'vs' | 'vs-dark'): void;
+    setFontSize(value: SourceFontSize): void;
     decorate(ranges: readonly InputDecoration[]): void; diagnose(issue: Option<InputDiagnostic>): void;
     onChange(callback: () => void): IDisposable; onCursor(callback: () => void): IDisposable;
     onCompositionStart(callback: () => void): IDisposable; onCompositionEnd(callback: () => void): IDisposable;
@@ -64,6 +70,7 @@ export async function createInputSurface(mode: InputMode, host: HTMLElement): Pr
             },
             jump(offset): void { revealNativeOffset(input, hasCrLf ? sourceText.slice(0, offset).replace(/\r\n/gu, '\n').length : offset); cursors.emit(); },
             setReadOnly(value): void { input.readOnly = value; }, setTheme(): void {}, decorate(): void {},
+            setFontSize(value): void { if (value === 'default') input.style.removeProperty('font-size'); else input.style.fontSize = `${value}px`; },
             diagnose(issue): void { input.setAttribute('aria-invalid', issue.kind === 'none' ? 'false' : 'true'); },
             dispose(): void { input.removeEventListener('input', changed); input.removeEventListener('select', cursor); input.removeEventListener('keyup', cursor); input.removeEventListener('click', cursor); input.removeEventListener('compositionstart', start); input.removeEventListener('compositionend', end); clear(); input.remove(); }
         };
@@ -79,6 +86,7 @@ export async function createInputSurface(mode: InputMode, host: HTMLElement): Pr
         getOffset(): number { const position = editor.getPosition(); return position === null ? 0 : editor.getModel()?.getOffsetAt(position) ?? 0; },
         jump(offset): void { const model = editor.getModel(); if (model === null) return; const position = model.getPositionAt(offset); editor.setPosition(position); editor.revealPositionInCenter(position); editor.focus(); },
         setReadOnly(value): void { editor.updateOptions({ readOnly: value }); }, setTheme(theme): void { monaco.editor.setTheme(theme); },
+        setFontSize(value): void { editor.updateOptions({ fontSize: value === 'default' ? 14 : value }); },
         decorate(ranges): void {
             const model = editor.getModel(); if (model === null) return;
             decorations.set(ranges.map((range) => { const start = model.getPositionAt(range.start); const end = model.getPositionAt(range.end); return { range: new monaco.Range(start.lineNumber, start.column, end.lineNumber, end.column), options: { inlineClassName: range.className } }; }));

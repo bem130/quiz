@@ -1,0 +1,11 @@
+# フォントswapとリロード位置
+
+Klee Oneの応答を一時停止した実ブラウザー試験では、Firefoxの設定欄が代替フォント使用中に短くなり、保存したscroll位置が範囲内へclampされる問題を確認した。1280×800・表示140%・下端10px手前で、1169.63pxが1127.97pxへclampされ、フォント完了後も1178.63pxとなった。読み込むボタンの画面内位置も44.55pxから35.55pxへ動いた。補正後は元の1169.63px・44.55pxに戻る。
+
+これはWindowsのFirefoxで再現した9pxの読み位置の問題である。CIで観測した3px差と同一原因であることは確定していない。通常の420px・100pxの復元は、同じ遅延条件でも3ブラウザーで一致した。
+
+復元処理は代替フォントでも直ちに画面を表示し、操作を受け付ける。フォントが読み込み中の場合だけ、`document.fonts.ready`完了後の2描画フレームでnative anchoringを落ち着かせてからscrollだけを一度補正する。入力、開閉、focusは再適用しない。[FontFaceSet.readyの仕様](https://developer.mozilla.org/en-US/docs/Web/API/FontFaceSet/ready)は、フォント読込と関連レイアウトの完了を待つ。
+
+pointer・touch・click・keyboard・wheel・input・focus、またはレイアウトが安定している間の新しいscrollが発生した場合は補正を取りやめる。初期復元が遅れて送る、適用済み位置と同じscroll通知は取り消しと扱わない。フォント状態・pane寸法・scroll範囲が変わった際のnative anchoringによる移動は、利用者の新しいscrollと区別する。対象DOMの置換や起動のやり直しでも古い補正を適用しない。完了・取消時に一時リスナーと参照を解放し、全体の再描画や常時監視を追加しない。Font Loading APIのないブラウザーは従来の一度の復元を使う。
+
+`menu-reload.spec.ts`は実フォント応答をgateで制御し、初期scroll通知の後でもclampを回復できること、新しいscrollや入力・focusを上書きしないことを3ブラウザーで確認する。1280px・390pxの通常試験が失敗した場合は、入力値を除いた`MENU_RELOAD_DIAGNOSTIC`をCIログへ出力する。

@@ -55,6 +55,17 @@ export function restoreMenuUi(root: HTMLElement, state: MenuUiState): void {
         const owner = nodes.get(state.focusOwner);
         if (owner instanceof HTMLElement) { owner.setAttribute('tabindex', '-1'); owner.focus({ preventScroll: true }); }
     }
+    restoreScroll(nodes, state);
+}
+
+/** Scroll correction never restores fields, disclosures or focus. */
+export function restoreMenuScroll(root: HTMLElement, state: MenuUiState): void {
+    const nodes = new Map<string, Element>();
+    for (const node of elements(root)) { const id = key(node); if (id !== null) nodes.set(id, node); }
+    restoreScroll(nodes, state);
+}
+
+function restoreScroll(nodes: ReadonlyMap<string, Element>, state: MenuUiState): void {
     for (const [id, saved] of state.scroll) {
         const node = nodes.get(id); if (!(node instanceof HTMLElement)) continue;
         node.scrollTop = saved.top; node.scrollLeft = saved.left;
