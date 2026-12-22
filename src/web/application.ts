@@ -902,9 +902,11 @@ export class QuizApplication {
             if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.busy) return;
             if (!confirm('このアプリのoffline cacheを削除して再起動する。IndexedDBの草稿・ユーザー・学習記録は保持する。再取得には通信が必要である。よいか。')) return;
             if (!('caches' in globalThis) || !('serviceWorker' in navigator)) { this.inform('この環境ではoffline cache操作を利用できない。'); return; }
-            const result = await clearAppCache(new URL(import.meta.env.BASE_URL, location.origin).href, caches, navigator.serviceWorker);
-            if (!result.ok) { this.inform(result.error); return; }
-            location.reload();
+            try {
+                const result = await clearAppCache(new URL(import.meta.env.BASE_URL, location.origin).href, caches, navigator.serviceWorker);
+                if (!result.ok) { this.inform(result.error); return; }
+                location.reload();
+            } catch { this.inform('この環境ではoffline cache操作を利用できない。'); }
         }, this.busy));
         parent.append(settings);
     }
@@ -1405,10 +1407,13 @@ export class QuizApplication {
     }
     private async registerWorker(): Promise<void> {
         if (!('serviceWorker' in navigator) || import.meta.env.DEV) return;
+        let initial = true;
         try {
-            const registration = await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
+            const workers = navigator.serviceWorker;
+            initial = workers.controller === null;
+            const registration = await workers.register(`${import.meta.env.BASE_URL}sw.js`);
             this.observeWorker(registration);
-        } catch { this.workerFailed(navigator.serviceWorker.controller === null); }
+        } catch { this.workerFailed(initial); }
     }
     private async checkUpdate(): Promise<void> {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || import.meta.env.DEV) return;
@@ -1428,14 +1433,15 @@ export class QuizApplication {
     }
     private async retryWorker(): Promise<void> {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.isSaving() || (this.editor.kind === 'some' && this.editor.value.isDirty())) { this.inform('学習・編集を終了してから準備を再試行する。'); return; }
-        const initial = this.updateState.kind === 'failed' ? this.updateState.initial : navigator.serviceWorker.controller === null;
+        const previous = this.updateState;
+        if (previous.kind !== 'failed') return;
         this.setUpdateState({ kind: 'preparing' }, 'オフライン・更新の準備を再試行している。');
         try {
             const registration = await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
             this.observeWorker(registration);
             if (!registration.installing && !registration.waiting) { await registration.update(); this.observeWorker(registration); }
             if (this.updateState.kind === 'idle') this.inform('オフライン・更新の準備を確認した。現在の版を引き続き利用できる。');
-        } catch { this.workerFailed(initial); }
+        } catch { this.workerFailed(previous.initial); }
     }
     private applyUpdate(): void {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.isSaving() || (this.editor.kind === 'some' && this.editor.value.isDirty())) { this.inform('学習・編集を終了してから更新する。'); return; }
@@ -1450,8 +1456,11 @@ export class QuizApplication {
                 (this.editor.kind === 'none' || !this.editor.value.isDirty())) { this.checkpointMenu(); location.reload(); }
             else this.setUpdateState({ kind: 'reload' }, '新しい版が有効になった。学習・編集を終了してからページを開き直せる。');
         };
-        navigator.serviceWorker.addEventListener('controllerchange', reload, { once: true });
-        try { worker.postMessage({ type: 'SKIP_WAITING' }); }
-        catch { navigator.serviceWorker.removeEventListener('controllerchange', reload); this.workerFailed(false); }
+        try {
+            const workers = navigator.serviceWorker;
+            workers.addEventListener('controllerchange', reload, { once: true });
+            try { worker.postMessage({ type: 'SKIP_WAITING' }); }
+            catch (error) { workers.removeEventListener('controllerchange', reload); throw error; }
+        } catch { this.workerFailed(false); }
     }
 }

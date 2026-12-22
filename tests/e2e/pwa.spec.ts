@@ -527,6 +527,33 @@ for (const failure of ['integrity', 'worker404', 'mime'] as const) {
     });
 }
 
+test('Service Workerへのアクセスを拒否されても起動と再試行ができ、許可後に準備が完了する', async ({ page }) => {
+    const server = await versionServer();
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+        await page.addInitScript(() => {
+            Object.defineProperty(navigator, 'serviceWorker', {
+                configurable: true, get() { throw new DOMException('Storage is disabled', 'SecurityError'); }
+            });
+        });
+        await page.goto(server.baseURL);
+        const retry = page.getByRole('button', { name: 'オフライン・更新の準備を再試行', exact: true });
+        await expect(retry).toBeVisible();
+        const users = await storedRows(page, 'users');
+        await retry.click();
+        await expect(page.getByRole('status')).toContainText('オフライン用の準備を完了できない');
+        await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
+        await page.getByRole('button', { name: '中断して結果を見る', exact: true }).click();
+        await page.getByRole('button', { name: 'メニューへ', exact: true }).click();
+        await page.evaluate(() => Reflect.deleteProperty(navigator, 'serviceWorker'));
+        await retry.click(); await ready(page);
+        await expect(retry).toHaveCount(0);
+        expect(await storedRows(page, 'users')).toEqual(users);
+        expect(errors).toEqual([]);
+    } finally { await server.close(); }
+});
+
 for (const failure of ['integrity', 'worker404'] as const) {
 test(`初回の${failure === 'integrity' ? 'install整合性検査' : 'register取得'}失敗を表示し、オンライン利用と保存データを保持して再試行できる`, async ({ page }) => {
     const server = await versionServer();
