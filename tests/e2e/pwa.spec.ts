@@ -331,7 +331,8 @@ test('旧版から新版を通知し、明示適用後も他tabの学習と旧ha
         await expect(apply).toBeAttached();
         await expect(apply).toBeVisible();
         let reloads = 0;
-        menu.on('framenavigated', frame => { if (frame === menu.mainFrame()) reloads += 1; });
+        // history.replaceState による位置保存でも framenavigated が届く。文書の読み込みだけを数える。
+        menu.on('load', () => { reloads += 1; });
         await Promise.all([menu.waitForEvent('load'), apply.click()]); await ready(menu);
         const newScript = await menu.locator('script[type=module][src]').getAttribute('src');
         expect(newScript).not.toBe(oldScript);

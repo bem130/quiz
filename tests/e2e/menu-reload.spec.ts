@@ -121,9 +121,12 @@ test('再読み込み後の通信中に利用者が操作した新しい位置�
         await page.reload({ waitUntil: 'domcontentloaded' }); await pending;
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
         await expand(page, settings);
-        await page.locator('[data-ui-key=menu-scope]').evaluate(node => { node.scrollTop = 80; });
+        const scope = page.locator('[data-ui-key=menu-scope]');
+        const chosen = await scope.evaluate(node => { node.scrollTop = 80; return node.scrollTop; });
+        expect(chosen).toBeGreaterThan(0);
         release(); await ready(page);
-        expect(await page.locator('[data-ui-key=menu-scope]').evaluate(node => node.scrollTop)).toBe(80);
+        // アンカーの相対位置を復元する際のサブピクセル丸めは通常の再読込と同じ許容幅とする。
+        expect(Math.abs(await scope.evaluate(node => node.scrollTop) - chosen)).toBeLessThanOrEqual(2);
         await expect(detail(page, settings)).toHaveAttribute('open', '');
         await expect(detail(page, backup)).not.toHaveAttribute('open', '');
     } finally { release(); }
