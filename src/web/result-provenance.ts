@@ -12,10 +12,16 @@ export type ProvenanceOptions = Readonly<{
     fetch?: (url: string, options: RequestInit) => Promise<Response>;
     /** UIやテスト側から短くできるが、上限は5秒。 */
     timeoutMs?: number;
+    signal?: AbortSignal;
 }>;
+export type ResultProvenanceResolver = Readonly<{
+    resolve(sources: readonly CompactSourceInput[], options?: ProvenanceOptions): Promise<readonly CompactSourceInput[]>;
+}>;
+type Cached = Readonly<{ git: CompactGit; expiresAt: number }>;
 
 function candidate(source: CompactSourceInput): Candidate | null {
     if (source.source.kind !== 'remote') return null;
+    if (source.source.url.length > 8192) return null;
     const identity = packageIdentity(source.source);
     if (!identity.ok || identity.value !== source.packageId) return null;
     try {
@@ -35,9 +41,18 @@ function candidate(source: CompactSourceInput): Candidate | null {
     } catch { return null; }
 }
 
-/** 任意呼出しの背景照合。結果は一致commitへの参照であり、Pagesのdeploy元を証明しない。
- * 永続cacheは持たず、revision全文をmoduleのkeyへ保持しない。失敗は常にunknownへ落とす。 */
-export async function resolveResultProvenance(sources: readonly CompactSourceInput[], options: ProvenanceOptions = {}): Promise<readonly CompactSourceInput[]> {
+/** アプリinstance専用の小さなLRU。digestは同内容の識別子であり、Gitやdeployの証明ではない。 */
+export function createResultProvenanceResolver(): ResultProvenanceResolver {
+    const cache = new Map<string, Cached>();
+    return { resolve: (sources, options = {}) => resolve(sources, options, cache) };
+}
+
+/** standalone互換API。繰り返すUIはfactoryを保持する。 */
+export function resolveResultProvenance(sources: readonly CompactSourceInput[], options: ProvenanceOptions = {}): Promise<readonly CompactSourceInput[]> {
+    return createResultProvenanceResolver().resolve(sources, options);
+}
+
+async function resolve(sources: readonly CompactSourceInput[], options: ProvenanceOptions, cache: Map<string, Cached>): Promise<readonly CompactSourceInput[]> {
     const output = sources.map(source => ({ ...source, git: UNKNOWN }));
     const controller = new AbortController();
     const fetcher = options.fetch ?? globalThis.fetch;
@@ -48,11 +63,20 @@ export async function resolveResultProvenance(sources: readonly CompactSourceInp
     let bytes = 0;
     let nextIndex = 0;
     const heads = new Map<string, Promise<string | null>>();
+    const keys = new Map<number, string>();
+    let cancel: (() => void) | undefined;
+    const cancelled = new Promise<void>(done => { cancel = () => { controller.abort(); done(); }; });
+    const abort = (): void => { cancel?.(); };
+    options.signal?.addEventListener('abort', abort, { once: true });
+    if (options.signal?.aborted) abort();
     async function read(url: string, limit: number): Promise<string | null> {
         if (expired() || bytes >= MAX_BATCH_BYTES) return null;
         try {
             const response = await fetcher(url, { credentials: 'omit', cache: 'no-store', redirect: 'error', signal: controller.signal });
-            if (!response.ok || expired() || !response.body) return null;
+            if (!response.ok || expired() || !response.body) {
+                if (response.body) response.body.cancel().catch(() => undefined);
+                return null;
+            }
             const reader = response.body.getReader();
             const decoder = new TextDecoder('utf-8', { fatal: true });
             let text = ''; let size = 0; let complete = false;
@@ -88,6 +112,18 @@ export async function resolveResultProvenance(sources: readonly CompactSourceInp
         while (!expired() && nextIndex < Math.min(MAX_SOURCES, sources.length)) {
             const index = nextIndex++; const source = sources.at(index); if (!source) return;
             const target = candidate(source); if (!target) continue;
+            let key: string;
+            try {
+                const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(source.revision));
+                if (expired()) return;
+                key = `${source.source.kind === 'remote' ? source.source.url : ''}\n${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
+            } catch { continue; }
+            keys.set(index, key);
+            const cached = cache.get(key);
+            if (cached && cached.expiresAt > Date.now()) {
+                output[index] = { ...source, git: cached.git };
+                continue;
+            }
             // pinned URLでも、backup由来のrevisionがURLの本文と同じとは限らない。
             const commit = target.commit ?? await head(target.repository); if (commit === null || expired()) continue;
             const url = `https://raw.githubusercontent.com/${target.repository}/${commit}/${target.path.split('/').map(encodeURIComponent).join('/')}`;
@@ -100,8 +136,24 @@ export async function resolveResultProvenance(sources: readonly CompactSourceInp
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<void>(resolve => { timer = setTimeout(() => { controller.abort(); resolve(); }, timeoutMs); });
-    try { await Promise.race([Promise.all([worker(), worker()]), deadline]); }
-    finally { if (timer !== undefined) clearTimeout(timer); controller.abort(); }
+    try { await Promise.race([Promise.all([worker(), worker()]), deadline, cancelled]); }
+    finally {
+        if (timer !== undefined) clearTimeout(timer);
+        controller.abort(); options.signal?.removeEventListener('abort', abort);
+    }
+    // Explicit navigation cancellation never poisons or refreshes cache entries.
+    // Staging until the batch settles also prevents abort-ignoring late tasks from writing it.
+    if (!options.signal?.aborted) {
+        for (const [index, key] of keys) {
+            const item = output[index]; if (!item) continue;
+            const previous = cache.get(key);
+            const cached: Cached = previous && previous.expiresAt > Date.now() ? previous : {
+                git: item.git, expiresAt: item.git.kind === 'unknown' ? Date.now() + 30_000 : Infinity
+            };
+            cache.delete(key); cache.set(key, cached);
+            while (cache.size > MAX_SOURCES) { const oldest = cache.keys().next(); if (oldest.done) break; cache.delete(oldest.value); }
+        }
+    }
     // Abortを無視する外部fetch実装が遅れて完了しても、返却配列を書き換えない。
     return output.slice();
 }

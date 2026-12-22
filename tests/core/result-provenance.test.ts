@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { CompactSourceInput } from '../../src/core/compact-result.ts';
 import { packageIdentity } from '../../src/core/identity.ts';
 import { parseQuiz, serializeQuiz } from '../../src/core/schema.ts';
-import { resolveResultProvenance } from '../../src/web/result-provenance.ts';
+import { createResultProvenanceResolver, resolveResultProvenance } from '../../src/web/result-provenance.ts';
 
 const SHA = 'a'.repeat(40);
 const quiz = { version: 3, title: '題庫', description: '説明', table: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], patterns: [{ id: 'p', tokens: [{ type: 'hide', id: 'h', value: [{ type: 'key', field: 'name' }], answer: { mode: 'choice_from_entities' } }] }] };
@@ -92,4 +92,64 @@ await test('5MBを超えるrawは採用せずstreamを終了し、既知結果�
     assert.equal(result.at(0)?.git.kind, 'unknown');
     assert.equal(cancelled, true);
     assert.ok(readBytes < 6_000_000);
+});
+
+await test('同snapshotは通信ゼロで再利用し、異revisionと不正identityは証拠を共有しない', async () => {
+    const resolver = createResultProvenanceResolver(); const input = source('https://user.github.io/repo/a.json');
+    let calls = 0;
+    const fetch = (url: string): Promise<Response> => { calls++; return Promise.resolve(response(url.startsWith('https://api.github.com/') ? [{ sha: SHA }] : quiz)); };
+    assert.equal((await resolver.resolve([input], { fetch }))[0]?.git.kind, 'verified');
+    assert.equal(calls, 2);
+    assert.equal((await resolver.resolve([{ ...input }], { fetch }))[0]?.git.kind, 'verified');
+    assert.equal(calls, 2);
+    const changed = source('https://user.github.io/repo/a.json', { ...quiz, title: '新しいsnapshot' });
+    assert.equal((await resolver.resolve([changed], { fetch }))[0]?.git.kind, 'unknown');
+    assert.equal(calls, 4);
+    const wrongIdentity = source('https://user.github.io/other/a.json');
+    assert.equal((await resolver.resolve([{ ...input, packageId: wrongIdentity.packageId }], { fetch }))[0]?.git.kind, 'unknown');
+    assert.equal(calls, 4);
+});
+
+await test('unknownは30秒だけ再試行を抑制し、TTL後は再照合する', async context => {
+    const resolver = createResultProvenanceResolver(); const input = source('https://user.github.io/repo/a.json');
+    let now = 1000; let calls = 0;
+    context.mock.method(Date, 'now', () => now);
+    const fetch = (): Promise<Response> => { calls++; return Promise.resolve(response({}, 429)); };
+    await resolver.resolve([input], { fetch });
+    now += 29_999; await resolver.resolve([input], { fetch }); assert.equal(calls, 1);
+    now += 1; await resolver.resolve([input], { fetch }); assert.equal(calls, 2);
+});
+
+await test('positive LRUは32件、最近利用したsnapshotを保持し古いものだけ再取得する', async () => {
+    const resolver = createResultProvenanceResolver(); let calls = 0;
+    const inputs = Array.from({ length: 33 }, (_, index) => source(`https://raw.githubusercontent.com/user/repo/${SHA}/${index}.json`));
+    const fetch = (): Promise<Response> => { calls++; return Promise.resolve(response(quiz)); };
+    await resolver.resolve(inputs.slice(0, 32), { fetch }); assert.equal(calls, 32);
+    const first = inputs[0]; const second = inputs[1]; const last = inputs[32];
+    assert.ok(first); assert.ok(second); assert.ok(last);
+    await resolver.resolve([first], { fetch });
+    await resolver.resolve([last], { fetch }); assert.equal(calls, 33);
+    await resolver.resolve([first], { fetch }); assert.equal(calls, 33);
+    await resolver.resolve([second], { fetch }); assert.equal(calls, 34);
+});
+
+await test('外部abortはfetch無視でも直ちに返り、後着値やunknownをcacheへ残さない', async () => {
+    const resolver = createResultProvenanceResolver(); const input = source(`https://raw.githubusercontent.com/user/repo/${SHA}/a.json`);
+    const controller = new AbortController();
+    let release: ((response: Response) => void) | undefined;
+    let started: (() => void) | undefined;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const pending = resolver.resolve([input], { signal: controller.signal, fetch: () => {
+        started?.(); return new Promise<Response>(resolve => { release = resolve; });
+    } });
+    await ready; controller.abort();
+    const result = await pending; assert.equal(result[0]?.git.kind, 'unknown');
+    release?.(response(quiz));
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    assert.equal(result[0]?.git.kind, 'unknown');
+    let calls = 0;
+    assert.equal((await resolver.resolve([input], { fetch: () => { calls++; return Promise.resolve(response(quiz)); } }))[0]?.git.kind, 'verified');
+    assert.equal(calls, 1);
+    const aborted = new AbortController(); aborted.abort();
+    assert.equal((await resolver.resolve([input], { signal: aborted.signal, fetch: () => { throw new Error('must not fetch'); } }))[0]?.git.kind, 'unknown');
 });
