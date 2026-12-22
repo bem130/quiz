@@ -180,6 +180,7 @@ export class QuizApplication {
 
     async start(): Promise<void> {
         this.menuReloadCleanup?.();
+        this.menuReloadCleanup = null;
         const incoming = new URL(location.href);
         const menuReload = readMenuReload(history.state, incoming.href);
         this.menuReloadReady = false;
@@ -273,7 +274,7 @@ export class QuizApplication {
             this.render();
         }
         if (this.state.kind === 'ready' && this.state.screen.kind === 'menu') {
-            if (!menuReloadInteracted) restoreMenuReload(this.view, menuReload, this.state.data.userId);
+            if (!menuReloadInteracted) this.menuReloadCleanup = restoreMenuReload(this.view, menuReload, this.state.data.userId);
             this.menuReloadReady = true;
         }
         stopTracking();
