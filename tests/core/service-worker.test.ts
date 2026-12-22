@@ -46,8 +46,10 @@ type Listener = (event: unknown) => void;
 type StaticFixture = Readonly<{ url: string; body: string; type: string }>;
 type TimerFixture = Readonly<{ setTimeout(callback: () => void, delay: number): number; clearTimeout(id: number): void }>;
 function isListener(value: unknown): value is Listener { return typeof value === 'function'; }
-async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = [], fetchOverride?: (request: Request | string) => Promise<Response>, timers?: TimerFixture): Promise<Readonly<{
+type WorkerOptions = Readonly<{ urls?: readonly string[]; failMatch?: boolean; failPost?: boolean; hangMatch?: boolean; timers?: TimerFixture }>;
+async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = [], fetchOverride?: (request: Request | string) => Promise<Response>, notification: WorkerOptions = {}): Promise<Readonly<{
     caches: MemoryCaches; events: Map<string, Listener>; requests: string[];
+    messages: readonly unknown[]; clientQueries: readonly unknown[];
     setOffline(value: boolean): void; setCorrupt(value: boolean): void;
     skipped(): boolean; request(request: Request): Promise<Response>; install(): Promise<void>; activate(): Promise<void>;
     pendingData(): number;
@@ -56,9 +58,12 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
     const files = [{ url: '/quiz/index.html', body, type: 'text/html' }, ...extra];
     const events = new Map<string, Listener>();
     const requests: string[] = [];
+    const messages: unknown[] = []; const clientQueries: unknown[] = [];
     let offline = false; let corrupt = false; let skipped = false;
     const source = await readFile(new URL('../../src/service-worker.ts', import.meta.url), 'utf8');
-    const code = stripTypeScriptTypes(source).replace(/export\s*\{\s*\};?/u, '');
+    const diagnostic = await readFile(new URL('../../src/core/precache-diagnostic.ts', import.meta.url), 'utf8');
+    const code = stripTypeScriptTypes(diagnostic).replace(/\bexport\s+/gu, '') + '\n' + stripTypeScriptTypes(source).replace(/^import .+;\r?$/gmu, '');
+    const { timers } = notification;
     const context = vm.createContext({
         URL, Request, Response, AbortController, setTimeout: timers?.setTimeout ?? setTimeout, clearTimeout: timers?.clearTimeout ?? clearTimeout, crypto: webcrypto,
         __APP_VERSION__: version,
@@ -66,7 +71,13 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
         caches: storage,
         self: {
             registration: { scope: 'https://example.test/quiz/' },
-            clients: { matchAll() { return Promise.resolve(activeClients ? [{ url: 'https://example.test/quiz/' }] : []); }, claim() { return Promise.resolve(); } },
+            clients: { matchAll(options: unknown) {
+                clientQueries.push(options);
+                if (notification.failMatch) return Promise.reject(new Error('private matchAll failure'));
+                if (notification.hangMatch) return new Promise<readonly Readonly<{ url: string; postMessage(data: unknown): void }>[]>(() => undefined);
+                const urls = notification.urls ?? (activeClients ? ['https://example.test/quiz/'] : []);
+                return Promise.resolve(urls.map(url => ({ url, postMessage(data: unknown) { if (notification.failPost) throw new Error('private postMessage failure'); messages.push(data); } })));
+            }, claim() { return Promise.resolve(); } },
             skipWaiting() { skipped = true; return Promise.resolve(); },
             addEventListener(type: string, handler: unknown) { if (!isListener(handler)) throw new Error('listener'); events.set(type, handler); }
         },
@@ -87,7 +98,7 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
         return completion;
     }
     return {
-        caches: storage, events, requests, setOffline(value) { offline = value; }, setCorrupt(value) { corrupt = value; }, skipped() { return skipped; },
+        caches: storage, events, requests, messages, clientQueries, setOffline(value) { offline = value; }, setCorrupt(value) { corrupt = value; }, skipped() { return skipped; },
         async request(request) {
             let response = Promise.resolve(Response.error());
             let background = Promise.resolve();
@@ -144,6 +155,58 @@ await test('installは全資産のhashを確認し、HTMLが200で返る欠損as
     await assert.rejects(worker.install(), /Precache integrity/u);
     assert.equal((await worker.caches.keys()).length, 0);
     assert.equal(worker.skipped(), false);
+});
+
+await test('install診断は未制御を含むscope内windowだけへ最小情報を送り、利用者データを含めない', async () => {
+    const worker = await workerHarness('v2', new MemoryCaches(), true, [], undefined, { urls: [
+        'https://example.test/quiz/', 'https://example.test/quiz/editor?private=user-data',
+        'https://example.test/another/', 'https://example.test/quiz-foreign/', 'https://foreign.test/quiz/'
+    ] });
+    worker.setCorrupt(true); await assert.rejects(worker.install(), /Precache integrity/u);
+    assert.equal(worker.messages.length, 2);
+    const copied: unknown = JSON.parse(JSON.stringify(worker.messages[0]));
+    assert.deepEqual(copied, { type: 'QUIZ_PRECACHE_FAILURE', version: 'v2', stage: 'integrity', asset: 'index.html', status: 200, name: 'Error' });
+    assert.equal(JSON.stringify(worker.messages).includes('private'), false);
+    assert.equal(JSON.stringify(worker.clientQueries[0]), JSON.stringify({ type: 'window', includeUncontrolled: true }));
+});
+
+await test('Cache API open失敗も診断し、旧版cacheを消さず元の例外を返す', async () => {
+    class OpenFailure extends MemoryCaches {
+        override open(name: string): Promise<MemoryCache> {
+            return name.endsWith(':v2') ? Promise.reject(new DOMException('private secret', 'QuotaExceededError')) : super.open(name);
+        }
+    }
+    const storage = new OpenFailure(); await storage.open('quiz-web:%2Fquiz%2F:static:old');
+    const worker = await workerHarness('v2', storage);
+    await assert.rejects(worker.install(), /private secret/u);
+    assert.deepEqual(JSON.parse(JSON.stringify(worker.messages[0])), { type: 'QUIZ_PRECACHE_FAILURE', version: 'v2', stage: 'cache-open', asset: '', status: 0, name: 'QuotaExceededError' });
+    assert.equal(JSON.stringify(worker.messages).includes('secret'), false);
+    assert.deepEqual(await storage.keys(), ['quiz-web:%2Fquiz%2F:static:old']);
+});
+
+await test('HTTP/MIME/body/cache-putの失敗段階を区別し、通知失敗でも旧版と元のinstall拒否を維持する', async () => {
+    for (const kind of ['http', 'mime', 'body', 'cache-put'] as const) {
+        const storage = new MemoryCaches(); await storage.open('quiz-web:%2Fquiz%2F:static:old');
+        if (kind === 'cache-put') {
+            class PutFailure extends MemoryCache { override put(): Promise<void> { return Promise.reject(new DOMException('private put detail', 'InvalidStateError')); } }
+            storage.values.set('quiz-web:%2Fquiz%2F:static:v2', new PutFailure());
+        }
+        const worker = await workerHarness('v2', storage, true, [], () => {
+            if (kind === 'http') return Promise.resolve(new Response('', { status: 503 }));
+            if (kind === 'mime') return Promise.resolve(new Response('<!doctype html><title>Quiz</title>', { headers: { 'Content-Type': 'text/plain' } }));
+            if (kind === 'body') return Promise.resolve(new Response(new ReadableStream({ start(controller) { controller.error(new Error('private body detail')); } }), { headers: { 'Content-Type': 'text/html' } }));
+            return Promise.resolve(new Response('<!doctype html><title>Quiz</title>', { headers: { 'Content-Type': 'text/html' } }));
+        });
+        await assert.rejects(worker.install());
+        assert.ok(JSON.stringify(worker.messages[0]).includes(`"stage":"${kind}"`));
+        assert.equal(JSON.stringify(worker.messages).includes('private'), false);
+        assert.deepEqual(await storage.keys(), ['quiz-web:%2Fquiz%2F:static:old']);
+    }
+    for (const notification of [{ failMatch: true }, { failPost: true }, { hangMatch: true }]) {
+        const worker = await workerHarness('v2', new MemoryCaches(), true, [], undefined, notification);
+        worker.setCorrupt(true); await assert.rejects(worker.install(), /Precache integrity/u);
+        assert.deepEqual(await worker.caches.keys(), []); assert.equal(worker.skipped(), false);
+    }
 });
 
 await test('waitingを自動解除せず、明示messageだけでskipWaitingする', async () => {
@@ -406,7 +469,7 @@ await test('完了しない取得でも追跡URLは128件以下で、lease後の
     const releases: Array<() => void> = [];
     const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => new Promise<Response>(resolve => {
         releases.push(() => resolve(new Response('{"late":true}', { headers: { 'Content-Type': 'application/json' } })));
-    }), timers);
+    }), { timers });
     const pending = Array.from({ length: 140 }, (_, index) => dispatchData(worker, new Request(`https://arbitrary.test/pending/${index}.json`)));
     assert.equal(worker.pendingData(), 128);
     await new Promise<void>(resolve => setImmediate(resolve));
