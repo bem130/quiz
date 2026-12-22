@@ -7,7 +7,14 @@
 body { margin: 0; background: var(--background); color: var(--text); height: 100dvh; overflow: hidden; }
 button, input, select, textarea { font: inherit; }
 button, input, select, textarea { border: 1px solid var(--border); border-radius: .5rem; background: var(--surface); color: var(--text); padding: .55rem .8rem; max-width: 100%; }
-button { cursor: pointer; margin: .25rem; touch-action: manipulation; min-height: 44px; }
+button { cursor: pointer; margin: .25rem; touch-action: manipulation; min-height: 44px; min-width: 24px; }
+/* Keep activation areas independent of the user's text scale. */
+:root { --compact-control-height: 24px; }
+select, input:not([type='checkbox'], [type='radio'], [type='range'], [type='color']) { min-height: var(--compact-control-height); min-width: var(--compact-control-height); }
+@media (any-pointer: coarse) {
+    :root { --compact-control-height: 44px; }
+    button { min-width: 44px; }
+}
 button:active { transform: scale(.98); }
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 ::-webkit-scrollbar { width: .35rem; height: .35rem; }
@@ -67,7 +74,7 @@ h1 { font-size: 1.5rem; } h2 { font-size: 1.3rem; }
 .quiz-card { min-width: 0; margin: 1rem 0; border: 1px solid var(--border); border-radius: .6rem; padding: .75rem; }
 .quiz-card legend { max-width: 100%; }
 .quiz-card small { display: block; overflow-wrap: anywhere; font-size: .75rem; }
-.pattern-choice { display: flex; align-items: center; gap: .6rem; padding: .5rem; cursor: pointer; }
+.pattern-choice { display: flex; align-items: center; gap: .6rem; padding: .5rem; cursor: pointer; min-height: var(--compact-control-height); }
 .pattern-choice > span { min-width: 0; }
 details { border-top: 1px solid var(--border); margin-top: 1rem; padding-top: .75rem; }
 summary { cursor: pointer; min-height: 44px; }
