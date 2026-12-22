@@ -25,13 +25,13 @@
             "dompurify": "3.4.17"
         },
         "eslint": {
-            "minimatch": "11.0.1"
+            "minimatch": "11.0.21"
         },
         "@eslint/config-array": {
-            "minimatch": "11.0.1"
+            "minimatch": "11.0.21"
         },
         "@typescript-eslint/typescript-estree": {
-            "minimatch": "11.0.1"
+            "minimatch": "11.0.21"
         }
     },
     "devDependencies": {
@@ -43,7 +43,7 @@
         "fake-indexeddb": "6.2.8",
         "typescript": "6.0.3",
         "typescript-eslint": "8.72.1",
-        "vite": "8.3.6"
+        "vite": "8.3.7"
     },
     "dependencies": {
         "@rdkit/rdkit": "2026.9.2",
