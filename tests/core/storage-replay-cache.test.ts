@@ -68,9 +68,9 @@ await test('warm cacheでも可変replay範囲・重複・user・summaryの不�
     assert.equal(isStoreRecord('sessions', f.state.record, cache), true);
 });
 
-async function rawSession(factory: IDBFactory, name: string, record: unknown): Promise<void> {
+async function rawRecord(factory: IDBFactory, name: string, record: unknown, store: 'sessions' | 'attempts' = 'sessions'): Promise<void> {
     await new Promise<void>((resolve,reject) => { const request = factory.open(name); request.onerror = () => reject(request.error ?? new Error('IDB open failed'));
-        request.onsuccess = () => { const db = request.result; const transaction = db.transaction('sessions', 'readwrite'); transaction.objectStore('sessions').put(record);
+        request.onsuccess = () => { const db = request.result; const transaction = db.transaction(store, 'readwrite'); transaction.objectStore(store).put(record);
             transaction.oncomplete = () => { db.close(); resolve(); }; transaction.onabort = () => { db.close(); reject(transaction.error ?? new Error('IDB aborted')); }; }; });
 }
 
@@ -85,14 +85,67 @@ await test('接続cacheをwarmにした後のIDB改変と不正backupを非破�
     const unavailable = serializeQuiz(value(parseQuiz({ version: 3, title: 'Unavailable', description: 'No distractors', table: [{ id: 'a', term: 'A' }, { id: 'b', term: 'A' }],
         patterns: [{ id: 'p', tokens: [{ type: 'hide', id: 'h', value: [{ type: 'key', field: 'term' }], answer: { mode: 'choice_from_entities' } }] }] })));
     for (const malformed of [invalid, ...[unavailable, `${f.revision}\n`].map(revision => ({ ...f.state.record, replay: { ...f.state.record.replay, packages: [{ id: f.packageId, revision }] } }))]) {
-        await rawSession(factory, name, malformed);
+        await rawRecord(factory, name, malformed);
         assert.equal((await storage.listSessions()).ok, false);
         assert.equal((await storage.commitAnswer(saving.phase.commit)).ok, false);
         assert.deepEqual(value(await storage.listAttempts()), []);
-        await rawSession(factory, name, f.state.record);
+        await rawRecord(factory, name, f.state.record);
         assert.deepEqual(value(await storage.exportBackup()), before);
     }
     assert.equal((await storage.restoreBackup({ ...before, records: { ...before.records, sessions: [invalid] } })).ok, false);
     assert.deepEqual(value(await storage.exportBackup()), before);
     value(await storage.commitAnswer(saving.phase.commit)); assert.equal(value(await storage.listAttempts()).length, 1);
+});
+
+await test('exportはcollection内の同一revision索引を共有し、backup境界では独立して検証する', async context => {
+    const f = fixture(); const factory = new IDBFactory(); const storage = value(await openQuizStorage('history-collection-cache', factory));
+    context.after(() => storage.close());
+    value(await storage.createUser({ id: f.state.record.userId, name: 'user', createdAt: 0 }));
+    value(await storage.replacePackage({ id: f.packageId, source: f.id, json: f.revision, revision: f.revision, updatedAt: 0 }, none));
+    for (let i = 0; i < 4; i++) value(await storage.startSession({ ...f.state.record, id: value(parseSessionId(`session-${i}`)) }));
+    const read = context.mock.method(ReplayValidationCache.prototype, 'read');
+    assert.equal(value(await storage.exportBackup()).records.sessions.length, 4);
+    const seen = read.mock.calls.flatMap(call => call.result?.kind === 'some' ? [call.result.value] : []);
+    assert.equal(seen.length, 8);
+    assert.equal(new Set(seen.slice(0, 4)).size, 1);
+    assert.equal(new Set(seen.slice(4)).size, 1);
+    assert.notEqual(seen[0], seen[4]);
+});
+
+await test('全件読取は別接続の追加と末尾の不正sessionを毎回検出し、削除を原子的に拒否する', async context => {
+    const f = fixture(); const factory = new IDBFactory(); const name = 'history-fresh-collection';
+    const storage = value(await openQuizStorage(name, factory)); const other = value(await openQuizStorage(name, factory));
+    context.after(() => { storage.close(); other.close(); });
+    value(await storage.createUser({ id: f.state.record.userId, name: 'user', createdAt: 0 }));
+    value(await storage.replacePackage({ id: f.packageId, source: f.id, json: f.revision, revision: f.revision, updatedAt: 0 }, none));
+    value(await storage.startSession(f.state.record));
+    const active = value(nextQuestion(f.state, 1)); assert.equal(active.phase.kind, 'question'); if (active.phase.kind !== 'question') return;
+    const saving = value(answerSession(active, { operationId: 'before-delete', selection: { kind: 'option', optionId: active.phase.question.correctOptionId }, now: 10 }));
+    assert.equal(saving.phase.kind, 'saving'); if (saving.phase.kind !== 'saving') return;
+    value(await storage.commitAnswer(saving.phase.commit));
+    assert.equal(value(await storage.exportBackup()).records.sessions.length, 1);
+    const last = { ...f.state.record, id: value(parseSessionId('zz-other')) };
+    value(await other.startSession(last));
+    const before = value(await storage.exportBackup()); assert.equal(before.records.sessions.length, 2);
+    await rawRecord(factory, name, { ...last, replay: { ...last.replay, questionIds: [questionId(f.packageId, 'p', 'missing')] } });
+    assert.equal((await storage.exportBackup()).ok, false);
+    assert.equal((await storage.deletePackage(f.packageId, 1)).ok, false);
+    assert.equal(value(await storage.listPackages()).length, 1);
+    assert.equal(value(await storage.listAttempts()).length, 1);
+    await rawRecord(factory, name, last);
+    assert.deepEqual(value(await storage.exportBackup()), before);
+});
+
+await test('終了処理は無関係なsessionの不正attemptも全件検証し、終了状態を書き込まない', async context => {
+    const f = fixture(); const factory = new IDBFactory(); const name = 'history-invalid-foreign-attempt';
+    const storage = value(await openQuizStorage(name, factory)); context.after(() => storage.close());
+    value(await storage.createUser({ id: f.state.record.userId, name: 'user', createdAt: 0 }));
+    value(await storage.replacePackage({ id: f.packageId, source: f.id, json: f.revision, revision: f.revision, updatedAt: 0 }, none));
+    value(await storage.startSession(f.state.record)); const before = value(await storage.listSessions());
+    const active = value(nextQuestion(f.state, 1)); assert.equal(active.phase.kind, 'question'); if (active.phase.kind !== 'question') return;
+    const saving = value(answerSession(active, { operationId: 'foreign-invalid', selection: { kind: 'option', optionId: active.phase.question.correctOptionId }, now: 10 }));
+    assert.equal(saving.phase.kind, 'saving'); if (saving.phase.kind !== 'saving') return;
+    await rawRecord(factory, name, { ...saving.phase.commit.attempt, sessionId: 'foreign', answerMs: -1 }, 'attempts');
+    assert.equal((await storage.finishSession(f.state.record.id, { answered: 0, correct: 0, idk: 0, durationMs: 1 }, 1)).ok, false);
+    assert.deepEqual(value(await storage.listSessions()), before);
 });
