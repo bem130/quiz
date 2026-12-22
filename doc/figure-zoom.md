@@ -17,3 +17,9 @@ native dialogは背景をinertにする。[HTML dialog](https://html.spec.whatwg
 #135の追加回帰は、倍率変更・手動scroll・回転前後の表示中心、Fit後の再拡大、右下端までの到達、余白の多いSVG、rangeのドラッグとnative wheelを確認する。余白の多い図を「文字が常に見える」とは判定せず、元viewBox・本文を維持したまま中心を保つことを確認する。
 
 追加検証結果: `npm run check`成功（unit 224件、source audit 170件、型検査、lint、本番ビルド）。拡大機能21件が3ブラウザーですべて成功し、回転の縦方向clampのassertion追加後も中心回帰3件が成功した。実装sourceとbuild版は`source-89cc952a4cf902aaa3bacf91`で一致する。記録は`tmp/zoom-position-check.log`、`tmp/zoom-position-results.json`、`tmp/zoom-position-rotation-final.json`、画像は`tmp/zoom-position-final-results/`内の`fit.png`と`center-400.png`に保持する。
+
+## 図の再配置
+
+拡大ボタンの出現で縦スクロールバーが増えると、表示中の図に使える幅も変わる。[ResizeObserver の通知](https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver#observation_errors)の途中でボタンを表示すると、同じ描画周期にさらに図の寸法が変わり、通知が完了しないことがある。#156 の回帰試験ではボタン出現時に図を220pxから204pxに縮め、Windows 版 WebKit で変更前のエラーを再現した。
+
+通知を受けた図を集め、次のフレームでまとめて計測する。全ての読み取り後に、表示状態が変わるボタンだけを更新する。拡大中の枠の寸法が変わったときも再配置は次のフレームで行う。図の差し替え、画面の終了、ダイアログを閉じる操作では対応する予約を破棄する。試験では回転と閉じる操作まで行い、フォーカス復帰、回答保存0件、実行時エラー0件を確認する。

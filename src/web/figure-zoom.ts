@@ -8,19 +8,31 @@ export function createFigureZoom(): Readonly<{
     const roots = new Map<HTMLElement, SVGSVGElement>();
     let active: Readonly<{ dialog: HTMLDialogElement; dismiss(restore: boolean): void }> | null = null;
     let serial = 0;
-    const resize = new ResizeObserver(entries => {
-        for (const entry of entries) {
-            if (!(entry.target instanceof SVGSVGElement)) continue;
-            const button = figures.get(entry.target); if (!button) continue;
-            const box = entry.target.viewBox.baseVal; const shown = entry.target.getBoundingClientRect();
+    const pending = new Set<SVGSVGElement>();
+    let visibilityFrame: number | null = null;
+    const updateButtons = (): void => {
+        visibilityFrame = null;
+        const changes: [HTMLButtonElement, boolean][] = [];
+        for (const svg of pending) {
+            const button = figures.get(svg); if (!button || !svg.isConnected) continue;
+            const box = svg.viewBox.baseVal; const shown = svg.getBoundingClientRect();
             const small = shown.width < box.width * .98 || shown.height < box.height * .98 ||
-                [...entry.target.querySelectorAll('text')].some(text => {
+                [...svg.querySelectorAll('text')].some(text => {
                     // 定義用の文字は直接表示されないため、拡大判定に使わない。
                     if (text.closest('defs,symbol,clipPath,marker')) return false;
                     const height = text.getBoundingClientRect().height; return height > 0 && height < 16;
                 });
-            button.hidden = !small || shown.width <= 0 || shown.height <= 0;
+            const hidden = !small || shown.width <= 0 || shown.height <= 0;
+            if (button.hidden !== hidden) changes.push([button, hidden]);
         }
+        pending.clear();
+        for (const [button, hidden] of changes) button.hidden = hidden;
+    };
+    // ボタンの出現でスクロールバーが増えると、観測中の図の幅も変わる。
+    // 通知中は配置を変えず、次のフレームで全図の計測を終えてから表示を切り替える。
+    const resize = new ResizeObserver(entries => {
+        for (const entry of entries) if (entry.target instanceof SVGSVGElement) pending.add(entry.target);
+        if (visibilityFrame === null && pending.size > 0) visibilityFrame = requestAnimationFrame(updateButtons);
     });
     const open = (svg: SVGSVGElement, opener: HTMLButtonElement, label: string): void => {
         if (active || !svg.isConnected || opener.hidden) return;
@@ -88,9 +100,16 @@ export function createFigureZoom(): Readonly<{
         range.addEventListener('input', () => change(Number(range.value)));
         less.addEventListener('click', () => change(scale - 25)); more.addEventListener('click', () => change(scale + 25));
         fit.addEventListener('click', () => { scale = 100; center = { x: .5, y: .5 }; update(true); });
-        const observer = new ResizeObserver(() => update()); observer.observe(frame);
+        let layoutFrame: number | null = null;
+        const observer = new ResizeObserver(() => {
+            if (layoutFrame === null && (geometry.viewportWidth !== frame.clientWidth || geometry.viewportHeight !== frame.clientHeight)) {
+                layoutFrame = requestAnimationFrame(() => { layoutFrame = null; update(); });
+            }
+        });
+        observer.observe(frame);
         const dismiss = (restore: boolean): void => {
             if (active?.dialog !== dialog) return;
+            if (layoutFrame !== null) cancelAnimationFrame(layoutFrame);
             active = null; observer.disconnect(); if (dialog.open) dialog.close(); dialog.remove();
             if (restore && opener.isConnected && !opener.hidden) opener.focus({ preventScroll: true });
             else if (restore && sourceRoot?.isConnected) {
@@ -122,14 +141,18 @@ export function createFigureZoom(): Readonly<{
             const old = figures.get(svg); if (old) return;
             const root = svg.parentElement; if (!(root instanceof HTMLElement)) return;
             const previous = roots.get(root);
-            if (previous) { resize.unobserve(previous); figures.get(previous)?.remove(); figures.delete(previous); }
+            if (previous) { resize.unobserve(previous); pending.delete(previous); figures.get(previous)?.remove(); figures.delete(previous); }
             const button = document.createElement('button'); button.type = 'button'; button.className = 'figure-zoom-open'; button.textContent = `${label}を拡大`; button.hidden = true;
             const alt = svg.getAttribute('aria-label') ?? '図'; const description = `${label}：${alt}`;
             button.setAttribute('aria-label', `${description}を拡大`);
             button.addEventListener('click', () => open(svg, button, description));
             controls.append(button); figures.set(svg, button); roots.set(root, svg); resize.observe(svg);
         },
-        reset(): void { active?.dismiss(false); resize.disconnect(); figures.clear(); roots.clear(); },
+        reset(): void {
+            if (visibilityFrame !== null) cancelAnimationFrame(visibilityFrame);
+            visibilityFrame = null; pending.clear();
+            active?.dismiss(false); resize.disconnect(); figures.clear(); roots.clear();
+        },
         isOpen: () => active !== null
     };
 }
