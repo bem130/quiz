@@ -4,7 +4,7 @@ import { rubyItems } from '../../src/web/source-tools.ts';
 
 const host = document.querySelector('#samples');
 if (!(host instanceof HTMLElement)) throw new Error('Missing rich text host');
-document.body.style.cssText = 'margin:12px;font-family:Arial,"Noto Sans",sans-serif;line-height:1.6;color:#14202c;background:white;';
+document.body.style.cssText = 'margin:12px;font-family:inherit;line-height:1.6;color:#14202c;background:white;';
 const examples = [
     ['simple', 'plain [漢字/かんじ] {訳語/translation} plain'],
     ['nested', 'plain {[漢字/かんじ]/meaning} plain'],
