@@ -1,5 +1,5 @@
-import { packageIdentity, parsePackageId, parseUserId, parseSessionId } from '../core/identity.ts';
-import type { PatternId } from '../core/identity.ts';
+import { packageIdentity, parsePackageId, parseUserId, parseSessionId, parseRecordKey } from '../core/identity.ts';
+import type { PackageId, PackageSource, PatternId, Revision } from '../core/identity.ts';
 import type { QuizFile } from '../core/model.ts';
 import { plainText } from '../core/content.ts';
 import { prepareQuiz } from '../core/quiz-engine.ts';
@@ -27,6 +27,9 @@ import { clearAppCache } from './cache-reset.ts';
 import { captureMenuUi, restoreMenuUi } from './menu-ui-state.ts';
 import { installTouchActivationGuard } from './touch-activation.ts';
 import { finishReasonLabel, resultLabel } from './result-labels.ts';
+import { buildCompactResult, formatCompactResult } from '../core/compact-result.ts';
+import type { CompactSourceInput } from '../core/compact-result.ts';
+import { createResultProvenanceResolver } from './result-provenance.ts';
 
 type LoadedPackage = Readonly<{ record: PackageRecord; quiz: QuizFile; prepared: PreparedQuiz }>;
 type Preferences = Readonly<{ theme: 'light' | 'dark' | 'black'; font: 'sans' | 'serif'; scale: number; mode: 'study' | 'test'; completion: 'questions' | 'time' | 'drain'; count: number; minutes: number }>;
@@ -107,6 +110,8 @@ export class QuizApplication {
     private pendingMenuRender = false;
     private discardMenuUi = false;
     private menuPatternCounts = new Map<string, number>();
+    private readonly resultProvenance = createResultProvenanceResolver();
+    private resultLookup: Option<AbortController> = none;
 
     constructor(host: HTMLElement) {
         this.host = host;
@@ -466,6 +471,8 @@ export class QuizApplication {
     }
 
     private render(): void {
+        if (this.resultLookup.kind === 'some') this.resultLookup.value.abort();
+        this.resultLookup = none;
         this.message.textContent = this.notice;
         this.syncThemeControls();
         if (this.state.kind === 'loading') {
@@ -1151,6 +1158,55 @@ export class QuizApplication {
         return side;
     }
 
+    private resultCopy(session: SessionState, panel: HTMLElement): void {
+        const controller = new AbortController();
+        this.resultLookup = some(controller);
+        const metadata: CompactSourceInput[] = [];
+        const seen = new Map<PackageId, Set<Revision>>();
+        for (const { question } of session.history) {
+            const revisions = seen.get(question.packageId) ?? new Set<Revision>();
+            if (revisions.has(question.revision)) continue;
+            revisions.add(question.revision); seen.set(question.packageId, revisions);
+            const identity = parseRecordKey(question.packageId);
+            if (!identity.ok || identity.value.length !== 2) continue;
+            const [kind, location] = identity.value;
+            if (typeof location !== 'string' || (kind !== 'remote' && kind !== 'draft')) continue;
+            const source: PackageSource = kind === 'remote' ? { kind, url: location } : { kind, id: location };
+            metadata.push({ packageId: question.packageId, revision: question.revision, source, git: { kind: 'unknown' } });
+        }
+        const button = element('button', '結果JSONをコピー'); button.type = 'button';
+        const status = element('p', '', 'result-copy-status'); status.setAttribute('aria-live', 'polite');
+        let text = '';
+        const current = (): boolean => !controller.signal.aborted && panel.isConnected && this.state.kind === 'ready' && this.state.screen.kind === 'result' && this.state.screen.session === session;
+        const prepare = (sources: readonly CompactSourceInput[]): boolean => {
+            const result = buildCompactResult(session.history, sources);
+            const formatted = result.ok ? formatCompactResult(result.value) : result;
+            if (!formatted.ok) { button.disabled = true; status.textContent = `結果を短い形式へ変換できない: ${formatted.error.detail}`; return false; }
+            text = formatted.value; button.disabled = false; return true;
+        };
+        const prepared = prepare(metadata);
+        if (prepared) status.textContent = metadata.length ? '出典のcommitを確認中。今コピーすると未確認分はunknown。' : '未回答のため出典情報はない。';
+        // Invoke the clipboard in the actual click handler, before any await/network.
+        button.addEventListener('click', () => {
+            if (button.disabled || !current()) return;
+            const failed = (): void => { if (current()) this.inform('結果をコピーできない。クリップボードの利用を許可して再試行する。'); };
+            try { void navigator.clipboard.writeText(text).then(() => { if (current()) this.inform('結果をコピーした。'); }, failed); }
+            catch { failed(); }
+        });
+        panel.append(button, status);
+        // Allow the result a paint opportunity; verification never blocks copying.
+        if (prepared && metadata.length) requestAnimationFrame(() => { setTimeout(() => {
+            if (!current()) return;
+            void this.resultProvenance.resolve(metadata, { signal: controller.signal }).then(sources => {
+                if (!current() || !prepare(sources)) return;
+                const verified = sources.filter(source => source.git.kind === 'verified').length;
+                status.textContent = `commit確認 ${verified}/${sources.length}。未確認はunknown。内容一致の確認であり配信版の証明ではない。`;
+            }, () => {
+                if (current()) status.textContent = 'commit確認 0件。未確認はunknown。結果はコピーできる。';
+            });
+        }, 0); });
+    }
+
     private renderResult(session: SessionState): void {
         const summary = sessionSummary(session, session.record.endedAt.kind === 'some' ? session.record.endedAt.value : Date.now());
         const panel = element('main', '', 'panel'); panel.append(element('h2', '結果'));
@@ -1158,20 +1214,7 @@ export class QuizApplication {
         panel.append(element('p', `正答 ${summary.correct} / 回答 ${summary.answered}、全体正答率 ${summary.answered ? Math.round(summary.correct / summary.answered * 100) : 0}%、分からないを除く正答率 ${known ? Math.round(summary.correct / known * 100) : 0}%、分からない ${summary.idk}件`));
         if (session.phase.kind === 'finished') panel.append(element('p', `終了理由: ${finishReasonLabel(session.phase.reason)}`));
         panel.append(this.button('同じ設定で再挑戦', () => this.begin()), this.button('間違えた問題を再挑戦', () => this.begin(some(retryCandidates(session))), retryCandidates(session).length === 0));
-        panel.append(this.button('結果JSONをコピー', async () => {
-            const history = session.history.map((entry) => {
-                const { revision: _revision, ...question } = entry.question;
-                void _revision; // revision原文はreplayに一度だけ格納する。
-                return { ...entry, question };
-            });
-            // URLで公開されている題庫はファイル実体を埋め込まずURLで参照する。草稿などURLを持たない題庫は従来どおり埋め込む。
-            const packages = session.record.replay.packages.map((pkg) => {
-                const loaded = this.state.kind === 'ready' ? this.state.data.packages.find((item) => item.record.id === pkg.id) : undefined;
-                return loaded !== undefined && /^https?:\/\//iu.test(loaded.record.source) ? { id: pkg.id, url: loaded.record.source } : pkg;
-            });
-            const replay = { ...session.record.replay, packages };
-            await navigator.clipboard.writeText(JSON.stringify({ summary, seed: session.config.seed, replay, history, rubyBuffer: this.rubyState.sessionId === session.record.id ? this.rubyState.items : [] }, null, 2)); this.inform('結果をコピーした。');
-        }));
+        this.resultCopy(session, panel);
         panel.append(this.button('メニューへ', async () => { if (this.state.kind === 'ready') this.state = { ...this.state, screen: { kind: 'menu' } }; await this.refreshData(); }));
         const list = element('ol');
         for (const entry of session.history) {

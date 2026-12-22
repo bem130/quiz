@@ -82,18 +82,17 @@ test('rubyを右クリックとキーボード操作で収集し、結果へ出�
     await page.getByRole('button', { name: '中断して結果を見る', exact: true }).click();
     await page.getByRole('button', { name: '結果JSONをコピー', exact: true }).click();
     const copied: unknown = await page.evaluate((): unknown => JSON.parse(window.toolsTest.copied));
-    expect(copied).toHaveProperty('rubyBuffer');
-    const packageRefs = await page.evaluate((): { urlOnly: boolean } => {
-        const parsed = JSON.parse(window.toolsTest.copied) as { replay: { packages: ReadonlyArray<Record<string, unknown>> } };
-        return { urlOnly: parsed.replay.packages.length > 0 && parsed.replay.packages.every((pkg) => typeof pkg['url'] === 'string' && !('revision' in pkg)) };
-    });
-    expect(packageRefs.urlOnly).toBe(true);
-    expect(copied).toMatchObject({ rubyBuffer: [expect.objectContaining({ base: expect.any(String), reading: expect.any(String) })] });
+    expect(copied).toMatchObject({ format: 'quiz-result', version: 2, answers: [], sources: [] });
+    expect(copied).not.toHaveProperty('rubyBuffer'); expect(copied).not.toHaveProperty('replay');
+    await openDetails(page, '収集したRuby Buffer');
+    await page.getByRole('button', { name: 'Ruby Bufferをコピー', exact: true }).click();
+    expect(await page.evaluate((): unknown => JSON.parse(window.toolsTest.copied))).toEqual([expect.objectContaining({ base: expect.any(String), reading: expect.any(String) })]);
     await page.getByRole('button', { name: '同じ設定で再挑戦', exact: true }).click();
     await expect(page.locator('.question-text')).toBeVisible();
     await page.getByRole('button', { name: '中断して結果を見る', exact: true }).click();
-    await page.getByRole('button', { name: '結果JSONをコピー', exact: true }).click();
-    expect(await page.evaluate((): unknown => JSON.parse(window.toolsTest.copied))).toMatchObject({ rubyBuffer: [] });
+    await openDetails(page, '収集したRuby Buffer');
+    await page.getByRole('button', { name: 'Ruby Bufferをコピー', exact: true }).click();
+    expect(await page.evaluate((): unknown => JSON.parse(window.toolsTest.copied))).toEqual([]);
 });
 
 test('source情報は明示的にコピーし、検証したlocal filemapだけを任意リンクにする', async ({ page }) => {
