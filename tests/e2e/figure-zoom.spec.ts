@@ -41,6 +41,27 @@ async function settled(page: Page): Promise<void> {
 }
 test.use({ viewport: { width: 320, height: 568 }, hasTouch: true });
 
+test('拡大操作の表示に伴って図の幅が変わっても同じ描画周期で再通知しない', async ({ page }) => {
+    const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+    await open(page);
+    // スクロールバーの出現による幅の変化を、OSのスクロールバー設定によらず再現する。
+    await page.addStyleTag({ content: `
+        .question-text svg { width: 220px !important; }
+        .question-text:has(+ .figure-zoom-controls button:not([hidden])) svg { width: 204px !important; }
+    ` });
+    await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
+    const opener = page.getByRole('button', { name: /問題文の図：細かい構造図を拡大/u });
+    await expect(opener).toBeVisible(); await settled(page);
+    const diagram = page.locator('.question-text svg');
+    expect(await diagram.evaluate(svg => svg.getBoundingClientRect().width)).toBeCloseTo(204, 0);
+    await opener.click(); await page.getByLabel('図の拡大率', { exact: true }).press('End');
+    for (const viewport of [{ width: 568, height: 320 }, { width: 320, height: 568 }]) {
+        await page.setViewportSize(viewport); await settled(page);
+    }
+    await page.keyboard.press('Escape'); await expect(opener).toBeFocused(); await settled(page);
+    expect(await attempts(page)).toBe(0); expect(errors).toEqual([]);
+});
+
 test('図の見えている中心を倍率変更・スクロール後・回転後に保ち、Fitは位置を初期化する', async ({ page }, info) => {
     await page.setViewportSize({ width: 390, height: 844 }); await open(page);
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();

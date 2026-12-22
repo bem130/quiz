@@ -1,4 +1,5 @@
-import { captureMenuUi, restoreMenuUi } from './menu-ui-state.ts';
+import { captureMenuUi, restoreMenuUi, restoreMenuScroll } from './menu-ui-state.ts';
+import type { MenuUiState } from './menu-ui-state.ts';
 import { isPatternId } from '../core/identity.ts';
 import type { PatternId } from '../core/identity.ts';
 
@@ -77,8 +78,57 @@ export function clearMenuReload(): void {
     try { history.replaceState(next, ''); } catch { /* optional UI checkpoint */ }
 }
 
-export function restoreMenuReload(root: HTMLElement, saved: MenuReloadState | null, userId: string): void {
-    if (saved === null || saved.userId !== userId) return;
-    restoreMenuUi(root, { details: new Map(saved.details), scroll: new Map(saved.scroll), fields: new Map(),
-        focus: null, focusOwner: null, windowX: saved.windowX, windowY: saved.windowY });
+export function restoreMenuReload(root: HTMLElement, saved: MenuReloadState | null, userId: string): (() => void) | null {
+    if (saved === null || saved.userId !== userId) return null;
+    let state: MenuUiState | null = { details: new Map(saved.details), scroll: new Map(saved.scroll), fields: new Map(),
+        focus: null, focusOwner: null, windowX: saved.windowX, windowY: saved.windowY };
+    restoreMenuUi(root, state);
+    if (!('fonts' in document) || document.fonts.status !== 'loading') return null;
+    // Fallback metrics can clamp scrollTop before a swap increases the range.
+    // Keep the UI interactive; correct once after fonts settle, unless superseded.
+    let targets = Array.from(root.querySelectorAll<HTMLElement>('[data-menu-scroll]'));
+    const position = (node: HTMLElement) => ({ top: node.scrollTop, left: node.scrollLeft, height: node.clientHeight,
+        width: node.clientWidth, extentHeight: node.scrollHeight, extentWidth: node.scrollWidth });
+    const applied = new Map(targets.map(node => [node, position(node)]));
+    const fontStatus = (): string => Array.from(document.fonts, font => font.status).join(',');
+    let appliedFonts = fontStatus();
+    const windowPosition = { x: window.scrollX, y: window.scrollY };
+    const inputTypes = ['pointerdown', 'touchstart', 'click', 'keydown', 'wheel', 'input', 'focusin'];
+    let active = true; let frame = 0;
+    const cancel = (): void => {
+        if (!active) return;
+        active = false; cancelAnimationFrame(frame);
+        for (const type of inputTypes) document.removeEventListener(type, cancel, true);
+        document.removeEventListener('scroll', onScroll, true);
+        targets = []; applied.clear(); state = null;
+    };
+    const onScroll = (): void => {
+        if (!active) return;
+        // Initial restore emits delayed scroll events too. Equal positions are
+        // ours. A native font/layout adjustment may also move the scroll range.
+        const changed = targets.some(node => node.scrollTop !== applied.get(node)?.top || node.scrollLeft !== applied.get(node)?.left) ||
+            window.scrollX !== windowPosition.x || window.scrollY !== windowPosition.y;
+        if (!changed) return;
+        const fonts = fontStatus();
+        const layoutChanged = targets.some(node => { const previous = applied.get(node); return previous === undefined || node.clientHeight !== previous.height ||
+            node.clientWidth !== previous.width || node.scrollHeight !== previous.extentHeight || node.scrollWidth !== previous.extentWidth; });
+        if (layoutChanged || fonts !== appliedFonts) {
+            for (const node of targets) applied.set(node, position(node));
+            appliedFonts = fonts; windowPosition.x = window.scrollX; windowPosition.y = window.scrollY;
+        } else cancel();
+    };
+    for (const type of inputTypes) document.addEventListener(type, cancel, { capture: true, passive: true });
+    document.addEventListener('scroll', onScroll, true);
+    document.fonts.ready.then(() => {
+        if (!active) return;
+        frame = requestAnimationFrame(() => {
+            if (!active) return;
+            frame = requestAnimationFrame(() => {
+                try {
+                    if (active && state !== null && targets.every(node => root.contains(node) && node.isConnected)) restoreMenuScroll(root, state);
+                } finally { cancel(); }
+            });
+        });
+    }).catch(cancel);
+    return cancel;
 }

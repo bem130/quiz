@@ -342,6 +342,30 @@ await test('候補数とschedule数が増えても開始と次問のschedule参�
     assert.ok(reads <= candidates.length * 2, `nextQuestion schedule reads: ${reads}`);
 });
 
+await test('testと明示retryは使わないschedule索引・全候補の概念集合を次問ごとに構築しない', () => {
+    const quiz = valueOf(parseQuiz({ title: '分岐', description: '不要な全走査を検出する',
+        table: Array.from({ length: 1000 }, (_, index) => ({ id: `r${index}`, label: `L${index}` })),
+        patterns: [{ id: 'p', tokens: [{ type: 'hide', id: 'h', value: [{ type: 'key', field: 'label' }], answer: { mode: 'choice_from_entities' } }] }] }));
+    let concepts = 0; let schedulesRead = 0;
+    const candidates = prepareQuiz(quiz, packageId, serializeQuiz(quiz)).candidates.map(candidate => new Proxy(candidate, {
+        get(target, key, receiver): unknown {
+            if (key === 'conceptId') concepts += 1;
+            const property: unknown = Reflect.get(target, key, receiver); return property;
+        }
+    }));
+    const schedules = candidates.map<ScheduleRecord>(candidate => ({ ...initialSchedule({ userId: userIdentity('guest'), packageId,
+        questionId: candidate.id, patternId: candidate.patternId, conceptId: candidate.conceptId }, 0),
+        state: 'REVIEW', get questionId() { schedulesRead += 1; return candidate.id; } }));
+    for (const mode of ['test', 'retry'] as const) {
+        const state = session({ mode: mode === 'test' ? 'test' : 'study', retry: mode === 'retry',
+            completion: { kind: 'questions', count: candidates.length }, candidates, schedules,
+            allowedPatternIds: [...new Set(candidates.map(candidate => candidate.patternId))] });
+        concepts = 0; schedulesRead = 0;
+        const next = valueOf(nextQuestion(state, 100)); assert.equal(next.phase.kind, 'question');
+        assert.equal(schedulesRead, 0); assert.ok(concepts <= 10, `concept reads: ${concepts}`);
+    }
+});
+
 await test('質問とwaitingへの遷移後も時計の逆行を拒否し、論理時刻は保存DTOへ含めない', () => {
     const first = prepared.candidates.at(0);
     assert.ok(first);
