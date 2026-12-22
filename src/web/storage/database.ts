@@ -39,8 +39,8 @@ function completion(transaction: IDBTransaction): Promise<Result<true, StorageEr
     });
 }
 
-function validRecord<K extends StoreName>(name: K, value: unknown, guard?: (value: unknown) => value is StoreRecord<K>): value is StoreRecord<K> {
-    return guard === undefined ? isStoreRecord(name, value) : guard(value);
+function validRecord<K extends StoreName>(name: K, value: unknown, guard?: (value: unknown) => value is StoreRecord<K>, replayCache?: ReplayValidationCache): value is StoreRecord<K> {
+    return guard === undefined ? isStoreRecord(name, value, replayCache) : guard(value);
 }
 
 async function readOne<K extends StoreName>(transaction: IDBTransaction, name: K, key: string, guard?: (value: unknown) => value is StoreRecord<K>): Promise<Result<Option<StoreRecord<K>>, StorageError>> {
@@ -56,9 +56,12 @@ async function readAll<K extends StoreName>(transaction: IDBTransaction, name: K
     const result: Result<unknown, StorageError> = await request(transaction.objectStore(name).getAll());
     if (!result.ok) return result;
     if (!Array.isArray(result.value)) return failure('invalid', `${name}の保存内容が不正である。`);
+    // 接続guardがないsnapshot等でも、同じcollection内のimmutableな題庫索引だけを共有する。
+    // 可変メタデータと各IDBレコードは引き続き全件検証する。
+    const replayCache = name === 'sessions' && guard === undefined ? new ReplayValidationCache() : undefined;
     const entries: StoreRecord<K>[] = [];
     for (const value of result.value) {
-        if (!validRecord(name, value, guard)) return failure('invalid', `${name}の保存内容が不正である。`);
+        if (!validRecord(name, value, guard, replayCache)) return failure('invalid', `${name}の保存内容が不正である。`);
         entries.push(value);
     }
     return success(entries);
@@ -371,12 +374,12 @@ export class QuizStorage {
             const existing = await readOne(transaction, 'packages', id, this.packageGuard.check); if (!existing.ok) return existing;
             if (existing.value.kind === 'none') return failure('missing', '削除する題庫が存在しない。');
             const purged = await this.purgePackage(transaction, id, now); if (!purged.ok) return purged;
-            const sessions = await readAll(transaction, 'sessions'); if (!sessions.ok) return sessions;
+            const sessions = await readAll(transaction, 'sessions', this.sessionGuard); if (!sessions.ok) return sessions;
             for (const session of sessions.value) {
                 if (!session.packageIds.includes(id)) continue;
                 const packageIds = session.packageIds.filter((packageId) => packageId !== id);
                 const changed = packageIds.length > 0
-                    ? await put(transaction, 'sessions', { ...session, packageIds })
+                    ? await put(transaction, 'sessions', { ...session, packageIds }, this.sessionGuard)
                     : await remove(transaction, 'sessions', session.id);
                 if (!changed.ok) return changed;
             }
@@ -391,7 +394,7 @@ export class QuizStorage {
                 if (entry.packageId === packageId) { const deleted = await remove(transaction, name, entry.id); if (!deleted.ok) return deleted; }
             }
         }
-        const sessions = await readAll(transaction, 'sessions'); if (!sessions.ok) return sessions;
+        const sessions = await readAll(transaction, 'sessions', this.sessionGuard); if (!sessions.ok) return sessions;
         const attempts = await readAll(transaction, 'attempts'); if (!attempts.ok) return attempts;
         for (const session of sessions.value) {
             if (!session.packageIds.includes(packageId)) continue;
@@ -400,7 +403,7 @@ export class QuizStorage {
                 ...session, endedAt: { kind: 'some', value: endedAt },
                 summary: { kind: 'some', value: summarized(attempts.value.filter((entry) => entry.sessionId === session.id), endedAt - session.startedAt) }
             };
-            const saved = await put(transaction, 'sessions', updated); if (!saved.ok) return saved;
+            const saved = await put(transaction, 'sessions', updated, this.sessionGuard); if (!saved.ok) return saved;
         }
         return success(true);
     }

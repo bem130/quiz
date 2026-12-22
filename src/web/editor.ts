@@ -1,5 +1,5 @@
-import { createInputSurface, defaultInputMode } from './editor-input.ts';
-import type { InputDecoration, InputMode, InputSurface } from './editor-input.ts';
+import { createInputSurface, defaultInputMode, sourceFontSize, SOURCE_FONT_SIZES } from './editor-input.ts';
+import type { InputDecoration, InputMode, InputSurface, SourceFontSize } from './editor-input.ts';
 import { parseContentToSegments, plainText } from '../core/content.ts';
 import type { ContentSegment } from '../core/content.ts';
 import { tokenizeKatex } from '../core/katex-parser.ts';
@@ -129,6 +129,9 @@ export async function mountDraftEditor(
     let loading = false;
     let composing = false;
     let busy = true;
+    let fontSize: SourceFontSize = 'default';
+    let appliedFontSize: SourceFontSize = 'default';
+    let fontSaving = false;
     let generation = 0;
     let timer: Option<number> = none;
     let parseTimer: Option<number> = none;
@@ -153,8 +156,12 @@ export async function mountDraftEditor(
     const saveButton = button('保存・再試行'); const saveAsButton = button('別名で保存'); const closeButton = button('編集を閉じる');
     const modeSelect = document.createElement('select'); modeSelect.setAttribute('aria-label', '入力方式');
     modeSelect.append(new Option('標準入力（textarea）', 'native'), new Option('高度編集（Monaco・デスクトップ向け）', 'advanced'));
+    const fontSelect = document.createElement('select'); fontSelect.setAttribute('aria-label', 'ソース文字サイズ');
+    fontSelect.append(new Option('既定', 'default'), ...SOURCE_FONT_SIZES.map(size => new Option(`${size}px`, String(size))));
+    const fontNotice = document.createElement('p'); fontNotice.setAttribute('role', 'status'); fontNotice.className = 'draft-font-notice'; fontNotice.hidden = true;
+    const fontMessage = (text: string): void => { fontNotice.hidden = false; fontNotice.textContent = text; };
     const modeNotice = document.createElement('p'); modeNotice.setAttribute('role', 'status');
-    toolbar.append(pathInput, openButton, newButton, folderButton, renameButton, moveButton, deleteButton, saveButton, saveAsButton, closeButton, labelControl('入力方式 ', modeSelect));
+    toolbar.append(pathInput, openButton, newButton, folderButton, renameButton, moveButton, deleteButton, saveButton, saveAsButton, closeButton, labelControl('入力方式 ', modeSelect), labelControl('ソース文字サイズ ', fontSelect));
     const status = document.createElement('p'); status.className = 'draft-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
     const diagnostic = document.createElement('p'); diagnostic.className = 'draft-diagnostic'; diagnostic.setAttribute('role', 'status');
     const tree = document.createElement('nav'); tree.setAttribute('aria-label', '草稿一覧'); tree.className = 'draft-tree';
@@ -177,15 +184,15 @@ export async function mountDraftEditor(
     const jsonPreview = document.createElement('pre'); jsonPreview.className = 'draft-json-preview'; jsonPreview.hidden = true;
     jsonPreview.setAttribute('aria-label', 'JSONプレビュー');
     const style = document.createElement('style');
-    style.textContent = `.draft-editor .draft-toolbar,.draft-editor .draft-selectors{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.draft-editor{display:flex;flex-direction:column;min-height:100%}.draft-editor .draft-main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1rem;flex:1 1 auto;min-width:0;padding-left:1rem}.draft-editor .draft-body{display:flex;align-items:stretch;flex:1 1 auto;min-height:0}.draft-editor .draft-sidebar{flex:0 0 16rem;min-width:0;display:flex;flex-direction:column;border-right:1px solid var(--border,#8090a0)}.draft-editor .draft-sidebar-head{flex:0 0 auto;padding:.35rem .45rem;border-bottom:1px solid var(--border,#8090a0);font-size:.85rem;font-weight:bold;letter-spacing:.05em}.draft-editor .draft-tree{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.25rem}.draft-editor .draft-status{flex:0 0 auto;margin:0;border-top:1px solid var(--border,#8090a0);padding:.25rem .45rem;font-size:.85rem}.draft-editor .draft-tree button{display:flex;align-items:center;gap:.35rem;width:100%;min-height:0;margin:0;padding:.3rem .45rem;border:1px solid transparent;border-radius:.35rem;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden}.draft-editor .draft-tree button:hover{background:var(--disabled-surface,#e5ebf1)}.draft-editor .draft-tree button[aria-current=true]{font-weight:bold;background:var(--disabled-surface,#e5ebf1);outline:2px solid currentColor}.draft-editor .draft-tree-chevron{flex:0 0 1em;text-align:center}.draft-editor .draft-tree-icon{flex:0 0 1.2em;text-align:center}.draft-editor .draft-tree-name{min-width:0;overflow:hidden;text-overflow:ellipsis}.draft-editor .draft-preview,.draft-editor .draft-json-preview{overflow:auto;max-height:65vh;white-space:pre-wrap;overflow-wrap:anywhere}.draft-editor .draft-pattern{padding:.75rem;border:1px solid #8090a0;border-radius:.4rem;margin-block:.5rem}.draft-editor .source-preview{cursor:pointer}.draft-editor .json-current{outline:2px solid #347ed0}.quiz-editor-ruby{background:#d0eaff55}.quiz-editor-gloss{background:#d6f8d655}.quiz-editor-math{background:#f5e7bb66}.quiz-editor-command{color:#7d39ae!important}@media(max-width:760px){.draft-editor .draft-main{grid-template-columns:1fr;padding-left:0}.draft-editor .draft-body{flex-direction:column}.draft-editor .draft-sidebar{flex:0 0 auto;border-right:none;border-bottom:1px solid var(--border,#8090a0)}.draft-editor .draft-tree{max-height:35vh}}`;
+    style.textContent = `.draft-editor .draft-toolbar,.draft-editor .draft-selectors{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.draft-editor{display:flex;flex-direction:column;min-height:100%}.draft-editor .draft-main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:1rem;flex:1 1 auto;min-width:0;padding-left:1rem}.draft-editor .draft-body{display:flex;align-items:stretch;flex:1 1 auto;min-height:0}.draft-editor .draft-sidebar{flex:0 0 16rem;min-width:0;display:flex;flex-direction:column;border-right:1px solid var(--border,#8090a0)}.draft-editor .draft-sidebar-head{flex:0 0 auto;padding:.35rem .45rem;border-bottom:1px solid var(--border,#8090a0);font-size:.85rem;font-weight:bold;letter-spacing:.05em}.draft-editor .draft-tree{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.25rem}.draft-editor .draft-status{flex:0 0 auto;margin:0;border-top:1px solid var(--border,#8090a0);padding:.25rem .45rem;font-size:.85rem}.draft-editor .draft-tree button{display:flex;align-items:center;gap:.35rem;width:100%;min-height:var(--compact-control-height,24px);margin:0;padding:.3rem .45rem;border:1px solid transparent;border-radius:.35rem;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden}.draft-editor .draft-tree button:hover{background:var(--disabled-surface,#e5ebf1)}.draft-editor .draft-tree button[aria-current=true]{font-weight:bold;background:var(--disabled-surface,#e5ebf1);outline:2px solid currentColor}.draft-editor .draft-tree-chevron{flex:0 0 1em;text-align:center}.draft-editor .draft-tree-icon{flex:0 0 1.2em;text-align:center}.draft-editor .draft-tree-name{min-width:0;overflow:hidden;text-overflow:ellipsis}.draft-editor .draft-preview,.draft-editor .draft-json-preview{overflow:auto;max-height:65vh;white-space:pre-wrap;overflow-wrap:anywhere}.draft-editor .draft-pattern{padding:.75rem;border:1px solid #8090a0;border-radius:.4rem;margin-block:.5rem}.draft-editor .source-preview{cursor:pointer}.draft-editor .json-current{outline:2px solid #347ed0}.quiz-editor-ruby{background:#d0eaff55}.quiz-editor-gloss{background:#d6f8d655}.quiz-editor-math{background:#f5e7bb66}.quiz-editor-command{color:#7d39ae!important}@media(max-width:760px){.draft-editor .draft-main{grid-template-columns:1fr;padding-left:0}.draft-editor .draft-body{flex-direction:column}.draft-editor .draft-sidebar{flex:0 0 auto;border-right:none;border-bottom:1px solid var(--border,#8090a0)}.draft-editor .draft-tree{max-height:35vh}}`;
     const right = document.createElement('div'); right.append(selectors, diagnostic, preview, jsonPreview);
     // 入力surfaceと初期草稿の準備が終わる前に操作を公開しない。
     // dynamic import中にもtoolbar自体は描画されるため、listener登録前のclickを防ぐ。
     for (const control of [pathInput, openButton, newButton, folderButton, renameButton, moveButton, deleteButton,
-        saveButton, saveAsButton, closeButton, modeSelect, rowSelect, patternSelect, renderedTab, jsonTab]) control.disabled = true;
+        saveButton, saveAsButton, closeButton, modeSelect, fontSelect, rowSelect, patternSelect, renderedTab, jsonTab]) control.disabled = true;
     status.textContent = '編集器を準備中…'; status.dataset['state'] = 'loading';
     main.append(editorHost, right); body.append(sidebar, main);
-    section.append(style, heading, toolbar, modeNotice, body, status); host.replaceChildren(section);
+    section.append(style, heading, toolbar, modeNotice, fontNotice, body, status); host.replaceChildren(section);
     let editor: InputSurface;
     try {
         editor = await createInputSurface(defaultInputMode(), inputHost);
@@ -197,6 +204,7 @@ export async function mountDraftEditor(
     }
     modeSelect.value = editor.mode; editorHost.dataset['inputMode'] = editor.mode;
     let subscriptions: ReadonlyArray<Readonly<{ dispose(): void }>> = [];
+    const applyFontSize = (): void => { if (!composing && appliedFontSize !== fontSize) { editor.setFontSize(fontSize); appliedFontSize = fontSize; } };
     const isDirty = (): boolean => composing || (active.kind === 'some' && active.value.text !== active.value.savedText);
     const report = (issue: EditorError): void => { if (!disposed) { status.textContent = `${issue.kind === 'initialization' ? '入力方式' : '未保存'}: ${issue.detail}`; status.dataset['state'] = 'error'; } };
     const stopTimer = (): void => { if (timer.kind === 'some') window.clearTimeout(timer.value); timer = none; };
@@ -210,6 +218,7 @@ export async function mountDraftEditor(
         saveAsButton.disabled = busy || composing || active.kind === 'none';
         pathInput.disabled = busy || composing;
         modeSelect.disabled = busy || composing;
+        fontSelect.disabled = busy || composing || fontSaving;
         for (const control of [rowSelect, patternSelect, renderedTab, jsonTab]) control.disabled = busy;
         editor.setReadOnly(busy || active.kind === 'none');
     };
@@ -561,7 +570,7 @@ export async function mountDraftEditor(
         }
     };
     const compositionStarted = (): void => { composing = true; stopTimer(); stopParseTimer(); updateControls(); };
-    const compositionEnded = (): void => { composing = false; updateControls(); validate(); scheduleSave(); };
+    const compositionEnded = (): void => { composing = false; applyFontSize(); updateControls(); validate(); scheduleSave(); };
     const cursorChanged = (): void => {
         if (parsed.kind === 'none' || active.kind === 'none' || active.value.text !== indexedText || composing) return;
         const offset = editor.getOffset();
@@ -590,10 +599,11 @@ export async function mountDraftEditor(
         try {
             const next = await createInputSurface(mode, nextHost);
             if (disposed) { next.dispose(); nextHost.remove(); return failure('disposed', '編集器は閉じられている。'); }
+            next.setFontSize(fontSize);
             next.setValue(active.kind === 'some' ? active.value.text : '');
             subscriptions.forEach((subscription) => subscription.dispose()); editor.dispose();
             inputHost = nextHost; inputHost.style.position = 'relative'; inputHost.style.inset = ''; inputHost.style.visibility = '';
-            editorHost.replaceChildren(inputHost); editor = next; wireInput();
+            editorHost.replaceChildren(inputHost); editor = next; appliedFontSize = fontSize; wireInput();
             modeSelect.value = mode; editorHost.dataset['inputMode'] = mode; modeNotice.textContent = '';
             validate(); editor.jump(offset); return ok(true);
         } catch (error) {
@@ -605,6 +615,22 @@ export async function mountDraftEditor(
         const mode = modeSelect.value; modeSelect.value = editor.mode;
         if (mode !== 'native' && mode !== 'advanced') return;
         navigate(() => switchInput(mode));
+    });
+    fontSelect.addEventListener('change', () => {
+        const raw = fontSelect.value; const requested = sourceFontSize(raw); fontSelect.value = String(fontSize);
+        if (disposed || busy || composing || fontSaving) return;
+        if (raw !== 'default' && requested === 'default') { fontMessage('指定した文字サイズは使用できない。'); return; }
+        action(async () => {
+            fontSaving = true; updateControls(); fontMessage('文字サイズを保存中…');
+            try {
+                const saved = await storage.setSetting({ id: 'editor.fontSizePx', value: String(requested) });
+                if (disposed) return;
+                if (!saved.ok) { fontMessage(`文字サイズを保存できない。前のサイズを維持した。${saved.error.message}`); return; }
+                fontSize = requested; applyFontSize(); fontSelect.value = String(fontSize);
+                fontMessage(composing ? '文字サイズを保存した。変換確定後に適用する。' : 'ソース文字サイズを保存した。');
+            } catch (error) { if (!disposed) fontMessage(`文字サイズを保存できない。前のサイズを維持した。${message(error)}`); }
+            finally { fontSaving = false; if (!disposed) updateControls(); }
+        });
     });
     const selectPreview = (): void => { previewDirty = true; renderPreview(); };
     rowSelect.addEventListener('change', selectPreview); patternSelect.addEventListener('change', selectPreview);
@@ -634,6 +660,14 @@ export async function mountDraftEditor(
         }
     };
     refreshTree();
+    try {
+        const savedFont = await storage.getSetting('editor.fontSizePx');
+        if (!savedFont.ok) fontMessage(`文字サイズを読み込めないため既定を使用する。${savedFont.error.message}`);
+        else if (savedFont.value.kind === 'some') {
+            fontSize = sourceFontSize(savedFont.value.value); fontSelect.value = String(fontSize); applyFontSize();
+            if (fontSize === 'default' && savedFont.value.value !== 'default') fontMessage('保存された文字サイズを使えないため既定を使用する。');
+        }
+    } catch (error) { fontMessage(`文字サイズを読み込めないため既定を使用する。${message(error)}`); }
     const savedPath = await storage.getSetting('editor.activePath');
     const previous = savedPath.ok && savedPath.value.kind === 'some' ? savedPath.value.value : '';
     const first = records.find((record) => record.id === previous && !record.id.endsWith('/')) ?? records.find((record) => !record.id.endsWith('/'));
