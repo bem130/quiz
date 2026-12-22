@@ -8,19 +8,30 @@ const fixture = JSON.stringify({ version: 3, title: 'リロードの位置確認
         { type: 'hide', id: 'h', value: [{ type: 'key', field: 'term' }], answer: { mode: 'choice_from_entities' } }] })) });
 const settings = 'ユーザー・表示・問題一覧';
 const backup = 'バックアップ・復元';
+async function settled(page: Page): Promise<void> {
+    await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    });
+}
 async function ready(page: Page): Promise<void> {
     await expect(page.getByRole('checkbox')).toHaveCount(60);
     await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
-    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await settled(page);
 }
 function detail(page: Page, label: string) { return page.locator('summary').filter({ hasText: label }).locator('..'); }
 async function expand(page: Page, label: string): Promise<void> {
     const node = detail(page, label); if (await node.getAttribute('open') === null) await node.locator(':scope > summary').click();
 }
 async function position(page: Page) {
-    return page.locator('[data-menu-scroll]').evaluateAll(nodes => nodes.map(node => ({
-        key: node.getAttribute('data-ui-key'), top: node.scrollTop, left: node.scrollLeft
-    })));
+    return page.locator('[data-menu-scroll]').evaluateAll(nodes => nodes.map(node => {
+        const box = node.getBoundingClientRect();
+        const anchor = Array.from(node.querySelectorAll('[data-menu-anchor]')).find(child => child.getBoundingClientRect().bottom > box.top);
+        return { key: node.getAttribute('data-ui-key'), top: node.scrollTop, left: node.scrollLeft,
+            anchor: anchor?.getAttribute('data-ui-key') ?? null,
+            offset: anchor === undefined ? null : anchor.getBoundingClientRect().top - box.top,
+            height: node.clientHeight, scrollHeight: node.scrollHeight };
+    }));
 }
 async function arrange(page: Page, mobile = false): Promise<void> {
     await expand(page, settings); await expand(page, backup);
@@ -31,6 +42,7 @@ async function arrange(page: Page, mobile = false): Promise<void> {
             if (node instanceof HTMLElement && typeof top === 'number') node.scrollTop = top;
         }
     }, mobile);
+    await settled(page);
 }
 test.beforeEach(async ({ page, context }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -42,19 +54,29 @@ for (const width of [1280, 390]) test(`${width}pxのリロードで展開とscro
     await page.setViewportSize({ width, height: 800 }); await page.goto('./'); await ready(page);
     await expand(page, settings); await page.getByRole('button', { name: 'UIスケール 140%', exact: true }).click();
     await arrange(page, width < 900);
-    const before = await position(page); expect(before.some(node => node.top > 0)).toBe(true);
+    await expect(page.getByLabel('新しいユーザー名', { exact: true })).toBeFocused();
+    // Screenshot preparation also waits for fonts/layout. Measure after that on
+    // both sides, so a pending native caret reveal is not mistaken for restore drift.
     await page.screenshot({ path: test.info().outputPath('before-reload.png') });
+    const before = await position(page); expect(before.some(node => node.top > 0)).toBe(true);
     await page.reload(); await ready(page);
-    const after = await position(page);
-    for (const previous of before) expect(Math.abs((after.find(node => node.key === previous.key)?.top ?? -1) - previous.top)).toBeLessThanOrEqual(2);
     await expect(detail(page, settings)).toHaveAttribute('open', ''); await expect(detail(page, backup)).toHaveAttribute('open', '');
+    await page.screenshot({ path: test.info().outputPath('after-reload.png') });
+    const after = await position(page);
+    for (const previous of before) {
+        const restored = after.find(node => node.key === previous.key);
+        expect(Math.abs((restored?.top ?? -1) - previous.top)).toBeLessThanOrEqual(2);
+        if (previous.anchor !== null && previous.offset !== null) {
+            expect(restored?.anchor).toBe(previous.anchor);
+            expect(Math.abs((restored?.offset ?? Infinity) - previous.offset)).toBeLessThanOrEqual(2);
+        }
+    }
     await expect(page.getByLabel('新しいユーザー名', { exact: true })).toHaveValue('');
     expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BODY');
     expect(await page.evaluate(() => document.documentElement.style.getPropertyValue('--text-scale'))).toBe('0.84');
     const state: unknown = await page.evaluate((): unknown => history.state);
     expect(JSON.stringify(state)).not.toContain('非保存の入力秘密'); expect(JSON.stringify(state)).not.toContain('focus');
     await writeFile(test.info().outputPath('positions.json'), JSON.stringify({ before, after }), 'utf8');
-    await page.screenshot({ path: test.info().outputPath('after-reload.png') });
 });
 
 test('別タブ・別共有URLと別ユーザーへ前のメニュー位置を転記しない', async ({ page }) => {
