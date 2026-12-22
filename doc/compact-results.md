@@ -11,3 +11,5 @@
 `verified` は固定commit URLまたは取得したcommitの内容と出題snapshotの一致を表す。GitHub Pagesへ実際に配信されたcommitの証明ではない。画面離脱後に照合が終わっても古い結果画面やコピー内容を更新しない。clipboardの拒否は画面へ通知し、結果自体は保持する。
 
 `tests/e2e/compact-results.spec.ts` は即時コピー、同一出典の重複排除、短いsnippet、照合後の更新、画面離脱、照合時間上限、clipboard拒否を検査する。ネットワークを制御する試験であり、実公開リポジトリの可用性や物理端末のclipboard権限を保証するものではない。
+
+短い結果JSONの作成には [Intl.Segmenter](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/Segmenter) による書記素判定を使う。このAPIが無い環境でも起動、出題、回答、結果の表示を維持し、コピー操作だけを無効にして理由を表示する。Unicodeを途中で切る代替処理や大きなpolyfillは使わない。API欠落を注入した3ブラウザー試験は機能の分離を検査するもので、特定の旧端末における対応状況や実機動作を保証しない。

@@ -1184,7 +1184,8 @@ export class QuizApplication {
             if (!formatted.ok) { button.disabled = true; status.textContent = `結果を短い形式へ変換できない: ${formatted.error.detail}`; return false; }
             text = formatted.value; button.disabled = false; return true;
         };
-        if (prepare(metadata)) status.textContent = metadata.length ? '出典のcommitを確認中。今コピーすると未確認分はunknown。' : '未回答のため出典情報はない。';
+        const prepared = prepare(metadata);
+        if (prepared) status.textContent = metadata.length ? '出典のcommitを確認中。今コピーすると未確認分はunknown。' : '未回答のため出典情報はない。';
         // Invoke the clipboard in the actual click handler, before any await/network.
         button.addEventListener('click', () => {
             if (button.disabled || !current()) return;
@@ -1194,7 +1195,7 @@ export class QuizApplication {
         });
         panel.append(button, status);
         // Allow the result a paint opportunity; verification never blocks copying.
-        if (metadata.length) requestAnimationFrame(() => { setTimeout(() => {
+        if (prepared && metadata.length) requestAnimationFrame(() => { setTimeout(() => {
             if (!current()) return;
             void this.resultProvenance.resolve(metadata, { signal: controller.signal }).then(sources => {
                 if (!current() || !prepare(sources)) return;

@@ -23,16 +23,17 @@ export type CompactResult = Readonly<{
         result: AnswerResult; answerMs: number;
     }>[];
 }>;
-export type CompactResultError = Readonly<{ kind: 'snapshot' | 'source' | 'text-budget' | 'output-budget'; detail: string }>;
+export type CompactResultError = Readonly<{ kind: 'snapshot' | 'source' | 'text-budget' | 'output-budget' | 'unsupported'; detail: string }>;
 const UNKNOWN: CompactGit = Object.freeze({ kind: 'unknown' });
 const MAX_OUTPUT = 1_000_000;
-const segmenter = new Intl.Segmenter('ja', { granularity: 'grapheme' });
+const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('ja', { granularity: 'grapheme' }) : undefined;
 function object(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value); }
 function matrix(value: RowValue): value is readonly (readonly Token[])[] { return Array.isArray(value) && value.every((item: unknown) => Array.isArray(item)); }
 function list(value: RowValue): value is readonly Token[] { return Array.isArray(value) && value.every((item: unknown) => !Array.isArray(item)); }
 function tokenObject(value: RowValue): value is Exclude<Token, string> { return typeof value === 'object' && !Array.isArray(value); }
 function failure(kind: CompactResultError['kind'], detail: string): Result<never, CompactResultError> { return err({ kind, detail }); }
 function short(text: string, maximum: number): Result<string, CompactResultError> {
+    if (!segmenter) return failure('unsupported', 'このブラウザーは書記素の区切り判定に対応していないため、短い結果JSONを作成できない。対応ブラウザーで再試行する。');
     let output = ''; let count = 0;
     for (const part of segmenter.segment(text)) {
         if (count === maximum) break;
@@ -43,6 +44,7 @@ function short(text: string, maximum: number): Result<string, CompactResultError
     return ok(output);
 }
 function project(tokens: readonly Token[], row: Row, maximum: number, question: boolean): Result<string, CompactResultError> {
+    if (!segmenter) return failure('unsupported', 'このブラウザーは書記素の区切り判定に対応していないため、短い結果JSONを作成できない。対応ブラウザーで再試行する。');
     let prefix = ''; let visits = 0; let limited = false; let complete = false;
     const append = (value: string, markup = true): void => {
         if (complete || limited) return;

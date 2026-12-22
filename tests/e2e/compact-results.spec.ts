@@ -121,3 +121,18 @@ test('5秒の照合失敗後もunknownをコピーでき、clipboard拒否を画
     await page.getByRole('button', { name: '結果JSONをコピー', exact: true }).click();
     await expect(page.getByRole('status')).toContainText('結果をコピーできない'); expect(errors).toEqual([]);
 });
+
+test('書記素APIが無い環境でも起動・回答を維持し、短いコピーだけ理由を表示する', async ({ page }) => {
+    const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+    let verificationRequests = 0;
+    await page.addInitScript(() => Object.defineProperty(Intl, 'Segmenter', { configurable: true, value: undefined }));
+    await page.route(API, route => { verificationRequests++; return route.fulfill({ json: [{ sha: COMMIT }] }); });
+    await page.route(RAW, route => { verificationRequests++; return route.fulfill({ contentType: 'application/json', body: fixture }); });
+    await start(page, 1); await finish(page, 1);
+    await expect(page.getByRole('button', { name: '結果JSONをコピー', exact: true })).toBeDisabled();
+    await expect(page.locator('.result-copy-status')).toContainText('書記素の区切り判定に対応していない');
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))));
+    expect(verificationRequests).toBe(0); expect(errors).toEqual([]);
+    await page.getByRole('button', { name: '同じ設定で再挑戦', exact: true }).click();
+    await expect(page.locator('.question-text')).toBeVisible();
+});
