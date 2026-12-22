@@ -1,0 +1,8 @@
+// KaTeX公式の全書体・全glyphを維持し、対応ブラウザー共通のWOFF2だけを配信する。
+@use 'katex/src/styles/katex' with (
+    $font-folder: 'katex/dist/fonts',
+    $use-woff2: true,
+    $use-woff: false,
+    $use-ttf: false,
+    $version: '0.19.1'
+);
