@@ -33,6 +33,7 @@ import { buildCompactResult, formatCompactResult } from '../core/compact-result.
 import type { CompactSourceInput } from '../core/compact-result.ts';
 import { createResultProvenanceResolver } from './result-provenance.ts';
 import { installPrecacheDiagnostics } from './precache-diagnostics.ts';
+import { createScaleControl, SCALE_PRESETS, validScale } from './ui-scale.ts';
 
 type LoadedPackage = Readonly<{ record: PackageRecord; quiz: QuizFile; prepared: PreparedQuiz }>;
 type Preferences = Readonly<{ theme: 'light' | 'dark' | 'black'; font: 'sans' | 'serif'; scale: number; mode: 'study' | 'test'; completion: 'questions' | 'time' | 'drain'; count: number; minutes: number }>;
@@ -72,7 +73,7 @@ function preferencesFrom(value: string): Preferences {
         return {
             theme: parsed['theme'] === 'dark' || parsed['theme'] === 'black' ? parsed['theme'] : 'light',
             font: parsed['font'] === 'serif' ? 'serif' : 'sans',
-            scale: typeof parsed['scale'] === 'number' && parsed['scale'] >= 0.5 && parsed['scale'] <= 1.7 ? parsed['scale'] : 1,
+            scale: validScale(parsed['scale']) ? parsed['scale'] : 1,
             mode: parsed['mode'] === 'test' ? 'test' : 'study',
             completion: parsed['completion'] === 'time' || parsed['completion'] === 'drain' ? parsed['completion'] : 'questions',
             count: typeof parsed['count'] === 'number' && Number.isInteger(parsed['count']) && parsed['count'] > 0 && parsed['count'] <= 1000 ? parsed['count'] : 10,
@@ -101,6 +102,7 @@ export class QuizApplication {
     private readonly themeToggle: HTMLButtonElement;
     private readonly themeLabel: HTMLElement;
     private readonly headerUser: HTMLElement;
+    private readonly scaleControl = createScaleControl(scale => this.run(() => this.changeScale(scale)));
     private updateState: UpdateState = { kind: 'idle' };
     private readonly observedRegistrations = new WeakSet<ServiceWorkerRegistration>();
     private readonly observedWorkers = new WeakSet<ServiceWorker>();
@@ -131,13 +133,15 @@ export class QuizApplication {
         this.themeToggle = this.button('', () => this.toggleTheme());
         this.themeToggle.setAttribute('aria-label', 'ダークテーマ'); this.themeToggle.className = 'theme-toggle';
         const themeControl = element('div', '', 'theme-control'); themeControl.append(this.themeLabel, this.themeToggle);
-        header.append(element('h1', '4択クイズ'), this.headerUser, themeControl, this.button('全画面', async () => {
+        const actions = element('div', '', 'header-actions');
+        actions.append(this.scaleControl.button, themeControl, this.button('全画面', async () => {
             if (document.fullscreenElement) await document.exitFullscreen(); else await this.host.requestFullscreen();
         }));
+        header.append(element('h1', '4択クイズ'), this.headerUser, actions);
         host.replaceChildren(header, this.message, this.view);
         installTouchActivationGuard(host);
         installPrecacheDiagnostics(new URL(`${import.meta.env.BASE_URL}sw.js`, document.baseURI));
-        this.syncThemeControls();
+        this.syncAppearanceControls();
         this.view.addEventListener('compositionstart', () => { if (this.state.kind === 'ready' && this.state.screen.kind === 'menu') this.menuComposing = true; });
         this.view.addEventListener('compositionend', () => {
             this.menuComposing = false;
@@ -479,10 +483,15 @@ export class QuizApplication {
         document.documentElement.dataset['theme'] = preferences.theme;
         document.documentElement.dataset['font'] = preferences.font;
         document.documentElement.style.setProperty('--text-scale', String(preferences.scale * UI_SCALE_BASE));
-        this.syncThemeControls();
+        this.syncAppearanceControls();
     }
 
-    private syncThemeControls(): void {
+    private syncAppearanceControls(): void {
+        const scale = this.state.kind === 'ready' ? this.state.preferences.scale : DEFAULTS.scale;
+        this.scaleControl.sync(scale, this.state.kind === 'ready' && !this.replacingPreferences);
+        for (const preset of this.view.querySelectorAll('[data-scale-preset]')) {
+            preset.setAttribute('aria-pressed', String(preset.getAttribute('data-scale-preset') === String(scale)));
+        }
         const theme = document.documentElement.dataset['theme'];
         const current = theme === 'black' ? 'ブラック' : theme === 'dark' ? 'ダーク' : 'ライト';
         const dark = theme === 'dark' || theme === 'black';
@@ -508,10 +517,15 @@ export class QuizApplication {
         return this.savePreferences({ ...this.state.preferences, theme }, 'appearance');
     }
 
-    private async savePreferences(preferences: Preferences, effect: 'render' | 'appearance' = 'render'): Promise<void> {
+    private changeScale(scale: number): Promise<void> | void {
+        if (this.state.kind !== 'ready' || this.replacingPreferences || !validScale(scale)) return;
+        return this.savePreferences({ ...this.state.preferences, scale }, 'scale');
+    }
+
+    private async savePreferences(preferences: Preferences, effect: 'render' | 'appearance' | 'scale' = 'render'): Promise<void> {
         if (this.state.kind !== 'ready' || this.replacingPreferences) return;
         this.state = { ...this.state, preferences };
-        if (effect === 'appearance') this.applyAppearance(preferences); else this.render();
+        if (effect === 'render') this.render(); else this.applyAppearance(preferences);
         const db = this.database(); if (db.kind === 'none') return;
         const generation = this.startGeneration;
         const current = (): boolean => generation === this.startGeneration && this.storage.kind === 'some' && this.storage.value === db.value;
@@ -519,8 +533,13 @@ export class QuizApplication {
             if (!current()) return;
             const saved = await db.value.setSetting({ id: 'preferences', value: JSON.stringify(preferences) });
             if (!current()) return;
-            if (!saved.ok) this.inform(effect === 'appearance' ? `画面の配色は変更したが、設定を保存できない: ${saved.error.message} 再読み込み前に配色を選び直して再試行できる。` : saved.error.message);
-            else if (this.state.kind === 'ready' && this.state.preferences === preferences && this.notice.startsWith('画面の配色は変更したが、設定を保存できない:')) this.inform('配色を保存した。');
+            if (!saved.ok) {
+                if (effect === 'scale') this.inform(`表示サイズを変更したが、設定を保存できない。${saved.error.message} 表示サイズをもう一度適用して再試行できる。`);
+                else this.inform(effect === 'appearance' ? `画面の配色は変更したが、設定を保存できない: ${saved.error.message} 再読み込み前に配色を選び直して再試行できる。` : saved.error.message);
+            } else if (this.state.kind === 'ready' && this.state.preferences === preferences) {
+                if (this.notice.startsWith('画面の配色は変更したが、設定を保存できない:')) this.inform('配色を保存した。');
+                else if (this.notice.startsWith('表示サイズを変更したが、設定を保存できない。')) this.inform('表示サイズを保存した。');
+            }
         };
         const pending = this.preferencesQueue.then(save);
         this.preferencesQueue = pending.catch(() => undefined);
@@ -531,13 +550,13 @@ export class QuizApplication {
     private async replacePreferences(db: QuizStorage, operation: () => Promise<void>): Promise<void> {
         if (this.replacingPreferences || this.busy) return;
         const generation = this.startGeneration;
-        this.replacingPreferences = true; this.view.inert = true; this.syncThemeControls();
+        this.replacingPreferences = true; this.view.inert = true; this.syncAppearanceControls();
         try {
             await this.preferencesQueue;
             if (generation !== this.startGeneration || this.storage.kind === 'none' || this.storage.value !== db) return;
             await operation();
         } finally {
-            if (generation === this.startGeneration) { this.replacingPreferences = false; this.view.inert = false; this.syncThemeControls(); }
+            if (generation === this.startGeneration) { this.replacingPreferences = false; this.view.inert = false; this.syncAppearanceControls(); }
         }
     }
 
@@ -546,7 +565,7 @@ export class QuizApplication {
         if (this.resultLookup.kind === 'some') this.resultLookup.value.abort();
         this.resultLookup = none;
         this.message.textContent = this.notice;
-        this.syncThemeControls();
+        if (this.state.kind !== 'ready') this.syncAppearanceControls();
         if (this.state.kind === 'loading') {
             this.view.replaceChildren(element('p', '保存領域を準備中…'), this.button('起動をやり直す', () => this.start())); return;
         }
@@ -598,7 +617,7 @@ export class QuizApplication {
             const target = this.view.querySelector(`[data-focus-key="${CSS.escape(focused)}"]`);
             if (target instanceof HTMLElement) target.focus({ preventScroll: true });
         }
-        this.syncThemeControls();
+        if (state.screen.kind === 'menu') this.syncAppearanceControls();
     }
 
     private setMenuSelection(selected: readonly PatternId[]): void {
@@ -930,10 +949,10 @@ export class QuizApplication {
             if (this.state.kind !== 'ready') return;
             return this.savePreferences({ ...this.state.preferences, font: this.state.preferences.font === 'sans' ? 'serif' : 'sans' });
         }));
-        for (const scale of [0.5, 0.65, 0.8, 1, 1.2, 1.4, 1.7]) settings.append(this.button(`UIスケール ${Math.round(scale * 100)}%`, () => {
-            if (this.state.kind !== 'ready') return;
-            return this.savePreferences({ ...this.state.preferences, scale });
-        }));
+        for (const percent of SCALE_PRESETS) {
+            const preset = this.button(`UIスケール ${percent}%`, () => this.changeScale(percent / 100));
+            preset.dataset['scalePreset'] = String(percent / 100); settings.append(preset);
+        }
         const url = element('input'); url.type = 'url'; url.placeholder = 'https://example.com/entry.json'; url.setAttribute('aria-label', '問題一覧のURL');
         settings.append(url, this.button('問題一覧を読み込む', async () => { await this.loadEntry(url.value, 'manual'); }, this.busy));
         for (const entry of state.data.entries) {
@@ -1396,7 +1415,7 @@ export class QuizApplication {
     }
 
     private keyboard(event: KeyboardEvent): void {
-        if (this.figureZoom.isOpen()) return;
+        if (this.figureZoom.isOpen() || this.scaleControl.isOpen()) return;
         if (event.isComposing || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement ||
             ((event.key === 'Enter' || event.key === ' ') && (event.target instanceof HTMLButtonElement || event.target instanceof HTMLAnchorElement)) ||
             (event.target instanceof HTMLElement && event.target.isContentEditable)) return;
