@@ -17,6 +17,7 @@ import type { QuizStorage } from './storage/database.ts';
 import { renderTokens, richText } from './content.ts';
 import { createFigureZoom } from './figure-zoom.ts';
 import { fetchText, resolveHttpUrl } from './network.ts';
+import { orderedPrefetch } from './ordered-prefetch.ts';
 import type { EditorController } from './editor.ts';
 import { importDraft } from './draft-import.ts';
 import { addRubyItem, editorFilesFromEntry, editorFilesFromSetting, folderKeys, sourceControls } from './source-tools.ts';
@@ -424,28 +425,34 @@ export class QuizApplication {
             const revisions = new Map(this.state.data.packages.map(item => [item.record.id, item.record.revision]));
             const accepted = new Map<string, Revision>();
             const errors: string[] = [];
-            for (const path of entry.value.files) {
+            type Download = Readonly<{ kind: 'skip' }> | Readonly<{ kind: 'invalid'; path: string }> |
+                Readonly<{ kind: 'file'; path: string; resolved: string; text: Awaited<ReturnType<typeof fetchText>> }>;
+            await orderedPrefetch(entry.value.files, async (path): Promise<Download> => {
                 const resolved = resolveHttpUrl(path, fetched.value.url);
-                if (!resolved.ok) { errors.push(path); continue; }
-                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(resolved.value)) continue;
+                if (!resolved.ok) return { kind: 'invalid', path };
+                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(resolved.value)) return { kind: 'skip' };
                 const text = await fetchText(resolved.value);
-                if (generation !== this.loadingGeneration) return none;
-                if (!text.ok) { errors.push(path); continue; }
-                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(text.value.url)) continue;
+                return { kind: 'file', path, resolved: resolved.value, text };
+            }, async (download) => {
+                if (download.kind === 'skip') return;
+                if (download.kind === 'invalid') { errors.push(download.path); return; }
+                const { text, path, resolved } = download;
+                if (!text.ok) { errors.push(path); return; }
+                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(text.value.url)) return;
                 const identity = packageIdentity({ kind: 'remote', url: text.value.url });
-                if (!identity.ok) { errors.push(path); continue; }
+                if (!identity.ok) { errors.push(path); return; }
                 const existing = revisions.get(identity.value);
                 const saved = await db.value.replacePackage({ id: identity.value, source: text.value.url, json: text.value.text, updatedAt: Date.now() }, existing === undefined ? none : some(existing));
-                if (generation !== this.loadingGeneration) return none;
-                if (!saved.ok) { errors.push(path); continue; }
+                if (generation !== this.loadingGeneration) return;
+                if (!saved.ok) { errors.push(path); return; }
                 revisions.set(identity.value, saved.value.revision);
                 accepted.set(identity.value, saved.value.revision);
                 // 失敗したファイルは以前の有効版と対応する編集先を保持する。
-                if (text.value.url !== resolved.value) editorFiles.delete(resolved.value);
-                const localPath = mappedPaths.get(resolved.value);
+                if (text.value.url !== resolved) editorFiles.delete(resolved);
+                const localPath = mappedPaths.get(resolved);
                 if (localPath === undefined) editorFiles.delete(text.value.url);
                 else editorFiles.set(text.value.url, { source: text.value.url, localPath });
-            }
+            }, () => generation === this.loadingGeneration);
             if (generation !== this.loadingGeneration) return none;
             if (editorFiles.size !== this.state.data.editorFiles.length ||
                 this.state.data.editorFiles.some(item => editorFiles.get(item.source)?.localPath !== item.localPath)) {
