@@ -12,6 +12,11 @@ const api = {
     render: (tex: string, display = false): string => {
         const span = document.createElement('span'); span.className = 'math'; renderer.render(tex, span, display); host.append(span); return span.innerHTML;
     },
+    fresh: (tex: string): void => {
+        const span = document.createElement('span'); span.className = 'math fresh-math';
+        katex.render(tex, span, { output: 'htmlAndMathml', throwOnError: false, trust: false, strict: 'warn', maxExpand: 1000, macros: {} });
+        host.append(span);
+    },
     stats: () => renderer.statistics(),
     fail: (tex: string): void => {
         const original = katex.render;

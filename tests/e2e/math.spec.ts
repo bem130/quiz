@@ -22,16 +22,25 @@ test('同じTeXの反復は再parseせず、MathMLと独立DOMとinline/display�
     await expect(page.locator('.katex-display')).toHaveCount(2);
     await expect(page.locator('math')).toHaveCount(91);
     await expect(page.locator('math annotation').first()).toHaveAttribute('encoding', 'application/x-tex');
+    await page.evaluate(() => { for (let index = 0; index < 3; index += 1) window.mathTest.fresh(String.raw`\frac{x^2+1}{y}`); });
     await page.locator('#fixture > span').nth(2).evaluate(node => { node.setAttribute('style', 'font-size:16px'); });
     await page.locator('#fixture > span').nth(3).evaluate(node => { node.setAttribute('style', 'font-size:32px'); });
-    await page.evaluate(async () => { await document.fonts.ready; });
+    await page.locator('.fresh-math').nth(0).evaluate(node => { node.setAttribute('style', 'font-size:16px'); });
+    await page.locator('.fresh-math').nth(1).evaluate(node => { node.setAttribute('style', 'font-size:32px'); });
+    await page.evaluate(async () => { void document.body.offsetHeight; await document.fonts.ready; });
     const widths = await page.locator('#fixture > span').evaluateAll(nodes => [nodes[2]?.getBoundingClientRect().width ?? 0, nodes[3]?.getBoundingClientRect().width ?? 0]);
-    expect(widths[0]).toBeGreaterThan(0); expect((widths[1] ?? 0) / (widths[0] ?? 1)).toBeCloseTo(2, 1);
+    const freshWidths = await page.locator('.fresh-math').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().width));
+    expect(widths[0]).toBeGreaterThan(0); expect(widths[1]).toBeGreaterThan(widths[0] ?? 0);
+    expect(widths[0]).toBeCloseTo(freshWidths[0] ?? 0, 1); expect(widths[1]).toBeCloseTo(freshWidths[1] ?? 0, 1);
+    const sizes = await page.locator('#fixture > span').evaluateAll(nodes => [nodes[2], nodes[3]].map(node => Number.parseFloat(getComputedStyle(node ?? document.body).fontSize)));
+    expect(sizes).toEqual([16, 32]);
     const inherited = page.locator('#fixture > span').nth(4);
-    const initial = await inherited.evaluate(node => node.getBoundingClientRect().width);
+    const initial = await inherited.evaluate(node => Number.parseFloat(getComputedStyle(node).fontSize));
+    expect(await inherited.evaluate(node => node.getBoundingClientRect().width)).toBeCloseTo(freshWidths[2] ?? 0, 1);
     await page.evaluate(() => document.documentElement.style.setProperty('--text-scale', '2'));
-    const enlarged = await inherited.evaluate(node => node.getBoundingClientRect().width);
-    expect(enlarged / initial).toBeCloseTo(2, 1);
+    const enlarged = await inherited.evaluate(node => Number.parseFloat(getComputedStyle(node).fontSize));
+    expect(enlarged).toBeCloseTo(initial * 2, 1);
+    expect(await inherited.evaluate(node => node.getBoundingClientRect().width)).toBeCloseTo(await page.locator('.fresh-math').nth(2).evaluate(node => node.getBoundingClientRect().width), 1);
 });
 
 test('不正TeXから回復し、危険commandとmacroの呼出し間漏れを防ぐ', async ({ page }) => {
