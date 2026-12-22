@@ -55,3 +55,11 @@ Monaco `0.57.0` はnpmのESMを使用し、editor workerとJSON workerをViteの
 `tests/e2e/editor-native.spec.ts` は3ブラウザのtouch emulationと標準textarea入力を使い、Monaco未取得、即時切替・再open、IMEの合成イベント、両previewとsource jump、保存失敗時の方式保持、高度編集の取得失敗後の継続を検証する。これは物理touch、iOS/Androidの画面キーボード、日本語IMEや読み上げを実機で確認した証拠ではない。
 
 追加の改行回帰は、補助文字より後のsourceをCRLFのnative表示へ移動し、CRLF・単独CRの両方でnativeとMonacoを往復して位置と元bufferを維持することを確認する。Firefoxの`fill()`が変換を確定する挙動と、未確定IMEの合成イベントを区別している。
+
+### 高度編集の依存監査
+
+Monaco 0.57.0 の `domSanitize.js` は同梱の DOMPurify 3.4.15 を相対パスで読み込む。以前の npm override で指定していた 3.4.17 と異なることを、公開した JavaScript で確認した。両版に対する [勧告1](https://github.com/advisories/GHSA-qm7q-q8h9-jg8q) と [勧告2](https://github.com/advisories/GHSA-hrxw-jjj6-2g2j) の前提となる `SAFE_FOR_TEMPLATES` の有効化と、処理後の DOM をテンプレートとして再実行する経路は、この編集器では確認されていない。
+
+直接依存を [DOMPurify 3.5.2](https://github.com/cure53/DOMPurify/releases/tag/3.5.2) に固定した。開発用の依存事前バンドルと本番ビルドの双方で、Monaco の該当 import にだけ同じ ESM を使う。`node_modules` のファイルは書き換えない。本番ビルドは Monaco の参照先が固定版から外れた場合や同梱版が残った場合に失敗する。Monaco 更新時はこの検査と置換の必要性を見直し、Markdown のホバー表示、JSON worker、再オープン、標準入力、オフライン編集を再検証する。
+
+2026-12-23 の [#115](https://github.com/bem130/quiz/issues/115) では、開発用の [Vite](https://github.com/advisories/GHSA-p4f5-76q4-ffq7) を 8.3.7、ESLint 系の [minimatch](https://github.com/advisories/GHSA-3924-r96c-gp9w) を 11.0.21、[cross-spawn](https://github.com/advisories/GHSA-w3gc-668g-rf8f) を 7.1.2 に更新した。Vite 開発サーバーはループバックに限定し、Pages で配信するのは静的なビルド成果物だけである。lint の対象パターンはリポジトリで指定し、題庫 JSON をシェルの引数として実行しない。確認には `npm ci`、`npm ls dompurify vite minimatch cross-spawn`、`npm audit` と通常の検証一式を使う。npm の監査にはパッケージ内に複製されたコードを個別に検出できない場合がある。
