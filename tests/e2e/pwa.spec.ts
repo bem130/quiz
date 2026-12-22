@@ -348,6 +348,47 @@ test('旧版から新版を通知し、明示適用後も他tabの学習と旧ha
     } finally { await context?.close(); await server.close(); }
 });
 
+test('メニューの展開と位置はnative SWの明示更新によるreloadでも保持する', async ({ page }) => {
+    const server = await versionServer();
+    try {
+        await page.setViewportSize({ width: 390, height: 800 });
+        await page.goto(server.baseURL); await ready(page);
+        await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
+        await page.locator('summary').filter({ hasText: 'バックアップ・復元' }).click();
+        server.publish(); await waiting(page);
+        const apply = page.getByRole('button', { name: '新しいアプリ版を適用', exact: true });
+        await expect(apply).toBeVisible();
+        const layout = page.locator('.menu-layout');
+        await layout.evaluate(node => { node.scrollTop = 220; });
+        // The real click scrolls its button into view. Measure that user-visible
+        // position, rather than a position before the required button scroll.
+        await apply.scrollIntoViewIfNeeded();
+        const before = await layout.evaluate(node => node.scrollTop); expect(before).toBeGreaterThan(0);
+        const marker = page.locator('summary').filter({ hasText: 'バックアップ・復元' });
+        await expect(marker).toBeInViewport();
+        const markerBefore = await marker.evaluate(node => node.getBoundingClientRect().top);
+        const removedHeight = await apply.evaluate(node => node.getBoundingClientRect().height + (document.querySelector('.app-message')?.getBoundingClientRect().height ?? 0));
+        const oldScript = await page.locator('script[type=module][src]').getAttribute('src');
+        await Promise.all([page.waitForEvent('load'), apply.click()]); await ready(page);
+        await expect(page.locator('.quiz-card')).toHaveCount(3);
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        expect(await page.locator('script[type=module][src]').getAttribute('src')).not.toBe(oldScript);
+        for (const label of ['ユーザー・表示・問題一覧', 'バックアップ・復元']) {
+            await expect(page.locator('summary').filter({ hasText: label }).locator('..')).toHaveAttribute('open', '');
+        }
+        // Removing the waiting button/status changes the bottom scroll range
+        // during activation. Keep the same visible control context, rather
+        // than requiring a pixel offset that belonged to the removed UI.
+        const after = await layout.evaluate(node => ({ top: node.scrollTop, maximum: node.scrollHeight - node.clientHeight }));
+        await expect(marker).toBeInViewport();
+        const markerAfter = await marker.evaluate(node => node.getBoundingClientRect().top);
+        expect(Math.abs(markerAfter - markerBefore)).toBeLessThanOrEqual(removedHeight + 2);
+        expect(after.top).toBeGreaterThan(0);
+        await test.info().attach('update-scroll', { body: JSON.stringify({ before, after, markerBefore, markerAfter, removedHeight }), contentType: 'application/json' });
+        expect(await page.evaluate(() => document.activeElement?.tagName)).toBe('BODY');
+    } finally { await server.close(); }
+});
+
 test('未保存の草稿がある間は新版をwaitingに留め、保存と編集終了後だけ明示適用する', async ({ page }) => {
     const server = await versionServer();
     try {
