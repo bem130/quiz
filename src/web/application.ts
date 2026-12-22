@@ -39,7 +39,7 @@ type Screen = Readonly<{ kind: 'menu' }> | Readonly<{ kind: 'editor' }> | Readon
     Readonly<{ kind: 'result'; session: SessionState }>;
 type ReadyState = Readonly<{ kind: 'ready'; data: Data; screen: Screen; selected: readonly PatternId[]; preferences: Preferences }>;
 type AppState = Readonly<{ kind: 'loading' }> | Readonly<{ kind: 'error'; message: string }> | ReadyState;
-type EntryLoadIntent = 'refresh' | 'manual' | 'shared';
+type EntryLoadIntent = 'refresh' | 'manual' | 'shared' | 'shared-default';
 type UpdateState = Readonly<{ kind: 'idle' | 'preparing' | 'reload' }> |
     Readonly<{ kind: 'ready'; registration: ServiceWorkerRegistration; worker: ServiceWorker }> |
     Readonly<{ kind: 'failed'; initial: boolean }>;
@@ -201,19 +201,25 @@ export class QuizApplication {
         if (!loaded.ok) { this.state = { kind: 'error', message: loaded.error }; this.render(); return; }
         this.state = { kind: 'ready', data: loaded.value, screen: { kind: 'menu' }, selected: [], preferences };
         this.render();
-        await this.loadEntry(new URL('entry.json', document.baseURI).href, 'refresh');
+        const defaultEntry = new URL('entry.json', document.baseURI).href;
+        const shared = incomingEntries.ok ? incomingEntries.value : [];
+        const saved = this.state.data.entries;
+        const initial = await this.loadEntry(defaultEntry, shared.includes(defaultEntry) ? 'shared-default' : 'refresh');
         if (superseded()) return;
-        if (this.state.kind === 'ready') {
-            const entries = this.state.data.entries;
-            for (const entry of entries) if (entry !== new URL('entry.json', document.baseURI).href) {
-                await this.loadEntry(entry, 'refresh'); if (superseded()) return;
-            }
+        const refreshed = new Map<string, Option<readonly PatternId[]>>([[defaultEntry, initial]]);
+        for (const entry of saved) {
+            if (refreshed.has(entry)) continue;
+            refreshed.set(entry, await this.loadEntry(entry, 'refresh')); if (superseded()) return;
         }
-        const received: PatternId[] = [];
+        // 登録順で更新した結果を共有URLの順番で集約し、同じ一覧をもう一度取得しない。
+        const received = new Set<PatternId>();
         let receivedShared = false;
-        if (incomingEntries.ok) for (const entry of incomingEntries.value) {
-            const loadedEntry = await this.loadEntry(entry, 'shared'); if (superseded()) return;
-            if (loadedEntry.kind === 'some') { receivedShared = true; received.push(...loadedEntry.value); }
+        for (const entry of shared) {
+            const loadedEntry = refreshed.get(entry) ?? await this.loadEntry(entry, 'shared'); if (superseded()) return;
+            if (loadedEntry.kind === 'some') {
+                receivedShared = true;
+                for (const pattern of loadedEntry.value) received.add(pattern);
+            }
         }
         if (this.state.kind === 'ready') {
             const pagePatterns = page.kind === 'some' ? this.state.data.packages.filter(item => item.record.source === page.value.source).flatMap(item => item.prepared.candidates.map(candidate => candidate.patternId)) : [];
@@ -227,7 +233,7 @@ export class QuizApplication {
             else if (scope.value.kind === 'some') {
                 this.state = { ...this.state, selected: scope.value.value };
                 const url = new URL(location.href); url.searchParams.set('scope', JSON.stringify(scope.value.value)); history.replaceState(null, '', url);
-            } else if (page.kind === 'none' && receivedShared) this.state = { ...this.state, selected: [...new Set(received)] };
+            } else if (page.kind === 'none' && receivedShared) this.state = { ...this.state, selected: [...received].filter(id => valid.has(id)) };
             this.render();
         }
         await this.registerWorker();
@@ -250,6 +256,7 @@ export class QuizApplication {
         }
         const drafts = await db.value.listDrafts(); if (!drafts.ok) return err(drafts.error.message);
         let packages = await db.value.listPackages(); if (!packages.ok) return err(packages.error.message);
+        let draftsChanged = false;
         // 不正JSONも編集中の草稿として保持し、検証済み版だけを題庫へ確定する。
         for (const draft of drafts.value.filter((item) => !item.id.endsWith('/'))) {
             const quiz = parseQuizJson(draft.text); if (!quiz.ok) continue;
@@ -259,17 +266,26 @@ export class QuizApplication {
             if (existing?.revision === json) continue;
             const saved = await db.value.replacePackage({ id: id.value, source: draft.id, json, revision: json, updatedAt: Date.now() }, existing ? some(existing.revision) : none);
             if (!saved.ok) return err(saved.error.message);
+            draftsChanged = true;
         }
         // 削除・名前変更された草稿の旧題庫を出題対象へ残さない。
         for (const record of packages.value) {
             const source: unknown = JSON.parse(record.id);
             if (Array.isArray(source) && source.at(0) === 'draft' && !drafts.value.some((draft) => draft.id === record.source)) {
                 const deleted = await db.value.deletePackage(record.id, Date.now()); if (!deleted.ok) return err(deleted.error.message);
+                draftsChanged = true;
             }
         }
-        packages = await db.value.listPackages(); if (!packages.ok) return err(packages.error.message);
+        if (draftsChanged) {
+            packages = await db.value.listPackages(); if (!packages.ok) return err(packages.error.message);
+        }
+        const previous = new Map(this.state.kind === 'ready' ? this.state.data.packages.map(item => [item.record.id, item] as const) : []);
         const loaded: LoadedPackage[] = [];
         for (const record of packages.value) {
+            const cached = previous.get(record.id);
+            if (cached && cached.record.revision === record.revision && cached.record.json === record.json) {
+                loaded.push({ ...cached, record }); continue;
+            }
             const quiz = parseQuizJson(record.json); const id = parsePackageId(record.id);
             if (!quiz.ok || !id.ok) return err('保存済み題庫の検証に失敗した。バックアップから復元できる。');
             loaded.push({ record, quiz: quiz.value, prepared: prepareQuiz(quiz.value, id.value, record.revision) });
@@ -341,13 +357,13 @@ export class QuizApplication {
         const generation = ++this.loadingGeneration;
         this.busy = true; this.inform('問題一覧を取得中…'); this.render();
         try {
-        if (intent !== 'refresh' && !this.state.data.entries.includes(url.value)) {
-            const entries = [...this.state.data.entries, url.value].slice(-50);
-            const saved = await db.value.setSetting({ id: 'entrySources', value: JSON.stringify(entries) });
-            if (generation !== this.loadingGeneration) return none;
-            if (!saved.ok) { this.inform(saved.error.message); return none; }
-            this.state = { ...this.state, data: { ...this.state.data, entries } };
-        }
+            if (intent !== 'refresh' && !this.state.data.entries.includes(url.value)) {
+                const entries = [...this.state.data.entries, url.value].slice(-50);
+                const saved = await db.value.setSetting({ id: 'entrySources', value: JSON.stringify(entries) });
+                if (generation !== this.loadingGeneration) return none;
+                if (!saved.ok) { this.inform(saved.error.message); return none; }
+                this.state = { ...this.state, data: { ...this.state.data, entries } };
+            }
             const fetched = await fetchText(url.value);
             if (generation !== this.loadingGeneration) return none;
             if (!fetched.ok) { this.inform('問題一覧を取得できない。保存済み題庫と草稿は引き続き利用できる。'); return none; }
@@ -363,36 +379,52 @@ export class QuizApplication {
                 }
             }
             const editorMapping = editorFilesFromEntry(fetched.value.text, fetched.value.url, entry.value.files);
-            const newEditorFiles: EditorFile[] = [];
-            const selected: PatternId[] = [];
+            const mappedPaths = new Map(editorMapping.ok ? editorMapping.value.map(item => [item.source, item.localPath] as const) : []);
+            const editorFiles = new Map(this.state.data.editorFiles.map(item => [item.source, item] as const));
+            // 取得開始時点の確定版を保持する。最終URLをキーに、書き込み時にDB上の版と必ず照合する。
+            const revisions = new Map(this.state.data.packages.map(item => [item.record.id, item.record.revision]));
+            const accepted = new Map<string, Revision>();
             const errors: string[] = [];
             for (const path of entry.value.files) {
                 const resolved = resolveHttpUrl(path, fetched.value.url);
                 if (!resolved.ok) { errors.push(path); continue; }
                 if (this.state.kind === 'ready' && this.state.data.dismissed.includes(resolved.value)) continue;
-                const before = await db.value.listPackages(); if (!before.ok) { errors.push(path); continue; }
                 const text = await fetchText(resolved.value);
                 if (generation !== this.loadingGeneration) return none;
                 if (!text.ok) { errors.push(path); continue; }
                 if (this.state.kind === 'ready' && this.state.data.dismissed.includes(text.value.url)) continue;
-                const quiz = parseQuizJson(text.value.text);
                 const identity = packageIdentity({ kind: 'remote', url: text.value.url });
-                if (!quiz.ok || !identity.ok) { errors.push(path); continue; }
-                const editorFile = editorMapping.ok ? editorMapping.value.find((item) => item.source === resolved.value) : undefined;
-                if (editorFile) newEditorFiles.push({ source: text.value.url, localPath: editorFile.localPath });
-                const existing = before.value.find((item) => item.id === identity.value);
-                const json = serializeQuiz(quiz.value);
-                const saved = await db.value.replacePackage({ id: identity.value, source: text.value.url, json, revision: json, updatedAt: Date.now() }, existing ? some(existing.revision) : none);
+                if (!identity.ok) { errors.push(path); continue; }
+                const existing = revisions.get(identity.value);
+                const saved = await db.value.replacePackage({ id: identity.value, source: text.value.url, json: text.value.text, updatedAt: Date.now() }, existing === undefined ? none : some(existing));
+                if (generation !== this.loadingGeneration) return none;
                 if (!saved.ok) { errors.push(path); continue; }
-                selected.push(...prepareQuiz(quiz.value, identity.value, json).candidates.map((candidate) => candidate.patternId));
+                revisions.set(identity.value, saved.value.revision);
+                accepted.set(identity.value, saved.value.revision);
+                // 失敗したファイルは以前の有効版と対応する編集先を保持する。
+                if (text.value.url !== resolved.value) editorFiles.delete(resolved.value);
+                const localPath = mappedPaths.get(resolved.value);
+                if (localPath === undefined) editorFiles.delete(text.value.url);
+                else editorFiles.set(text.value.url, { source: text.value.url, localPath });
             }
             if (generation !== this.loadingGeneration) return none;
-            const entrySources = entry.value.files.flatMap((path) => { const resolved = resolveHttpUrl(path, fetched.value.url); return resolved.ok ? [resolved.value] : []; });
-            const savedEditorFiles = await db.value.setSetting({ id: 'editorFiles', value: JSON.stringify([...this.state.data.editorFiles.filter((item) => !entrySources.includes(item.source)), ...newEditorFiles]) });
-            if (!savedEditorFiles.ok) { this.inform(savedEditorFiles.error.message); return none; }
+            if (editorFiles.size !== this.state.data.editorFiles.length ||
+                this.state.data.editorFiles.some(item => editorFiles.get(item.source)?.localPath !== item.localPath)) {
+                const saved = await db.value.setSetting({ id: 'editorFiles', value: JSON.stringify([...editorFiles.values()]) });
+                if (generation !== this.loadingGeneration) return none;
+                if (!saved.ok) { this.inform(saved.error.message); return none; }
+            }
             await this.refreshData();
             if (generation !== this.loadingGeneration) return none;
-            if (this.state.kind === 'ready' && (intent === 'manual' || (intent === 'refresh' && !this.state.selected.length)) && (selected.length > 0 || errors.length === 0)) this.state = { ...this.state, selected: [...new Set(selected)] };
+            const available = new Map(this.state.data.packages.map(item => [item.record.id, item]));
+            const patterns = new Set<PatternId>();
+            for (const [id, revision] of accepted) {
+                const item = available.get(id);
+                if (!item || item.record.revision !== revision) { errors.push(id); continue; }
+                for (const candidate of item.prepared.candidates) patterns.add(candidate.patternId);
+            }
+            const selected = [...patterns];
+            if (this.state.kind === 'ready' && (intent === 'manual' || (intent !== 'shared' && !this.state.selected.length)) && (selected.length > 0 || errors.length === 0)) this.state = { ...this.state, selected };
             if (intent === 'manual' && (selected.length > 0 || errors.length === 0)) {
                 this.sharedInputError = none;
                 const shared = new URL(location.href);
@@ -400,7 +432,7 @@ export class QuizApplication {
                 shared.searchParams.set('entry', url.value); shared.searchParams.delete('entries'); shared.searchParams.delete('scope'); history.replaceState(null, '', shared);
             }
             this.inform(errors.length ? `${errors.length}ファイルを取得・検証できなかった。以前の有効版は保持している。` : `${plainText(entry.value.label)} を読み込んだ。`);
-            return selected.length > 0 || errors.length === 0 ? some([...new Set(selected)]) : none;
+            return selected.length > 0 || errors.length === 0 ? some(selected) : none;
         } finally { if (generation === this.loadingGeneration) { this.busy = false; this.render(); } }
     }
 
