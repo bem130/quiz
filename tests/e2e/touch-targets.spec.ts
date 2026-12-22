@@ -1,6 +1,9 @@
 import { expect, test } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
 
+type ActivationTrace = { type: string; key: string; detail: number; pointerType: string; node: number; focus: number; prevented: boolean };
+declare global { interface Window { touchKeyboardTrace: ActivationTrace[] } }
+
 async function openSettings(page: Page): Promise<void> {
     const details = page.locator('details').filter({ has: page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }) });
     if (await details.getAttribute('open') === null) await details.locator('summary').click();
@@ -17,6 +20,22 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
     test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
 
     test('50/100/170%と縦横で選択・設定を操作し、文字倍率を保持する', async ({ page }, testInfo) => {
+        await page.addInitScript(() => {
+            window.touchKeyboardTrace = [];
+            const ids = new WeakMap<Element, number>(); let next = 0;
+            const id = (node: EventTarget | null): number => {
+                if (!(node instanceof Element)) return 0;
+                const known = ids.get(node); if (known !== undefined) return known;
+                next += 1; ids.set(node, next); return next;
+            };
+            for (const type of ['keydown', 'keyup', 'click', 'change', 'focusin', 'focusout']) document.addEventListener(type, event => {
+                const record: ActivationTrace = { type, key: event instanceof KeyboardEvent && event.key === ' ' ? 'Space' : '',
+                    detail: event instanceof UIEvent ? event.detail : 0, pointerType: event instanceof PointerEvent ? event.pointerType : '',
+                    node: id(event.target), focus: id(document.activeElement), prevented: false };
+                window.touchKeyboardTrace.push(record); if (window.touchKeyboardTrace.length > 40) window.touchKeyboardTrace.shift();
+                queueMicrotask(() => { record.prevented = event.defaultPrevented; });
+            }, true);
+        });
         await page.goto('./');
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         expect(await page.evaluate(() => matchMedia('(any-pointer: coarse)').matches)).toBe(true);
@@ -34,8 +53,17 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
                 await row.tap(); lastTap = await page.evaluate(() => performance.now());
                 await expect(checkbox).toBeChecked({ checked: !checked });
                 // Keyboard activation still reaches the same native checkbox.
+                await page.evaluate(() => { window.touchKeyboardTrace = []; });
                 await checkbox.focus(); await page.keyboard.press('Space');
-                await expect(checkbox).toBeChecked({ checked });
+                try { await expect(checkbox).toBeChecked({ checked }); }
+                catch (error) {
+                    const events = await page.evaluate(() => window.touchKeyboardTrace);
+                    console.error('TAP_SPACE_DIAGNOSTIC', JSON.stringify({ viewport, scale, checked, events }));
+                    await testInfo.attach(`tap-space-${viewport.width}-${scale}.json`, {
+                        body: JSON.stringify(events, null, 2), contentType: 'application/json'
+                    });
+                    throw error;
+                }
                 const mode = page.getByLabel('学習・テスト', { exact: true });
                 const count = page.getByLabel('問題数', { exact: true });
                 await area(mode, 44); await area(count, 44);

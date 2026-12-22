@@ -30,6 +30,7 @@ import { captureMenuUi, restoreMenuUi } from './menu-ui-state.ts';
 import { checkpointMenuReload, clearMenuReload, menuReloadSelection, readMenuReload, restoreMenuReload } from './menu-reload.ts';
 import { installTouchActivationGuard } from './touch-activation.ts';
 import { createMenuPatternIndex } from './menu-pattern-index.ts';
+import { installMenuActivationBoundary } from './menu-activation.ts';
 import { finishReasonLabel, resultLabel } from './result-labels.ts';
 import { buildCompactResult, formatCompactResult } from '../core/compact-result.ts';
 import type { CompactSourceInput } from '../core/compact-result.ts';
@@ -116,6 +117,7 @@ export class QuizApplication {
     private mistakesOpen: boolean | null = null;
     private published: Option<PublishedPages> = none;
     private menuComposing = false;
+    private readonly menuActivation: ReturnType<typeof installMenuActivationBoundary>;
     private pendingMenuRender = false;
     private discardMenuUi = false;
     private menuReloadReady = false;
@@ -133,6 +135,9 @@ export class QuizApplication {
         this.message.setAttribute('role', 'status');
         this.message.setAttribute('aria-live', 'polite');
         this.view = element('div', '', 'app-view');
+        this.menuActivation = installMenuActivationBoundary(this.view,
+            () => this.state.kind === 'ready' && this.state.screen.kind === 'menu' && !this.busy && !this.replacingPreferences,
+            () => { if (this.pendingMenuRender && !this.menuComposing) this.render(); });
         const header = element('header', '', 'app-header');
         this.headerUser = element('span', 'Guest');
         this.themeLabel = element('span', '', 'theme-current');
@@ -582,6 +587,7 @@ export class QuizApplication {
     }
 
     private render(): void {
+        if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.busy || this.replacingPreferences || this.discardMenuUi) this.menuActivation.reset();
         this.resultListCleanup?.(); this.resultListCleanup = null;
         if (this.state.kind !== 'ready') this.figureZoom.reset();
         if (this.resultLookup.kind === 'some') this.resultLookup.value.abort();
@@ -619,7 +625,7 @@ export class QuizApplication {
         this.headerUser.textContent = state.data.users.find(user => user.id === state.data.userId)?.name ?? 'Guest';
         this.applyAppearance(state.preferences);
         if (state.screen.kind === 'editor' && this.editor.kind === 'some') return;
-        if (state.screen.kind === 'menu' && this.menuComposing && this.view.querySelector('.menu-layout')) { this.pendingMenuRender = true; return; }
+        if (state.screen.kind === 'menu' && (this.menuComposing || this.menuActivation.isActive()) && this.view.querySelector('.menu-layout')) { this.pendingMenuRender = true; return; }
         this.pendingMenuRender = false;
         const menuUi = state.screen.kind === 'menu' && !this.discardMenuUi && this.view.querySelector('.menu-layout') ? captureMenuUi(this.view) : null;
         this.discardMenuUi = false;
@@ -868,6 +874,7 @@ export class QuizApplication {
                 if (identity !== undefined) input.dataset['patternId'] = identity;
                 input.addEventListener('change', () => {
                     if (this.state.kind !== 'ready' || !identity) return;
+                    if (this.state.data.userId !== state.data.userId || !this.state.data.packages.some(item => item.prepared === loaded.prepared)) return;
                     this.setMenuSelection(input.checked ? [...this.state.selected, identity] : this.state.selected.filter(id => id !== identity));
                 });
                 label.append(input, richText(pattern.label), element('span', ` ${group?.count ?? 0}問`)); card.append(label);
