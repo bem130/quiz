@@ -608,6 +608,7 @@ export class QuizApplication {
         for (const input of this.view.querySelectorAll('input[data-pattern-id]')) if (input instanceof HTMLInputElement) input.checked = ids.has(input.dataset['patternId'] ?? '');
         const capacity = this.state.selected.reduce((sum, id) => sum + (this.menuPatternCounts.get(id) ?? 0), 0);
         const label = this.view.querySelector('[data-menu-capacity]'); if (label) label.textContent = `選択範囲: ${capacity}問`;
+        const summary = this.view.querySelector('[data-menu-selected-count]'); if (summary) summary.textContent = `対象 ${capacity}問`;
         for (const button of this.view.querySelectorAll('[data-menu-selection-action]')) if (button instanceof HTMLButtonElement) button.disabled = this.busy || capacity === 0;
     }
 
@@ -697,8 +698,9 @@ export class QuizApplication {
         };
         const packageEntry = (loaded: LoadedPackage, meta: string): HTMLButtonElement =>
             makeEntry((title) => title.append(richText(loaded.quiz.title)), meta, () => selectPackage(loaded));
-        const widget = (title: string, entries: readonly HTMLButtonElement[], emptyText: string): HTMLElement => {
+        const widget = (key: string, title: string, entries: readonly HTMLButtonElement[], emptyText: string): HTMLElement => {
             const card = element('section', '', 'panel widget');
+            card.dataset['uiKey'] = `widget-${key}`; card.dataset['menuAnchor'] = '';
             card.append(element('h2', title));
             if (!entries.length) card.append(element('p', emptyText, 'widget-empty'));
             else { const list = element('div', '', 'widget-entries'); list.append(...entries); card.append(list); }
@@ -737,10 +739,10 @@ export class QuizApplication {
             })];
         });
         grid.append(
-            widget('お気に入り', favoriteEntries, 'お気に入りはまだない。'),
-            widget('最近更新された問題', updatedEntries, '題庫はまだない。'),
-            widget('最近勉強した問題', studiedEntries, '学習履歴はまだない。'),
-            widget('ミスが多い問題', missedEntries, 'ミスした問題はまだない。'));
+            widget('favorites', 'お気に入り', favoriteEntries, 'お気に入りはまだない。'),
+            widget('updated', '最近更新された問題', updatedEntries, '題庫はまだない。'),
+            widget('studied', '最近勉強した問題', studiedEntries, '学習履歴はまだない。'),
+            widget('missed', 'ミスが多い問題', missedEntries, 'ミスした問題はまだない。'));
         return grid;
     }
 
@@ -749,7 +751,7 @@ export class QuizApplication {
         layout.dataset['uiKey'] = 'menu-layout'; layout.dataset['menuScroll'] = '';
         this.menuPatternCounts = new Map();
         for (const loaded of state.data.packages) for (const candidate of loaded.prepared.candidates) this.menuPatternCounts.set(candidate.patternId, (this.menuPatternCounts.get(candidate.patternId) ?? 0) + 1);
-        const scope = element('section', '', 'panel'); scope.append(element('h2', '出題範囲'));
+        const scope = element('section', '', 'panel'); scope.append(element('h2', '出題範囲')); scope.tabIndex = -1; scope.setAttribute('aria-label', '出題範囲');
         scope.dataset['uiKey'] = 'menu-scope'; scope.dataset['menuScroll'] = '';
         if (this.sharedInputError.kind === 'some') { const notice = element('p', this.sharedInputError.value, 'warning'); notice.setAttribute('role', 'alert'); scope.append(notice); }
         scope.append(this.button('すべて選択', () => {
@@ -823,7 +825,8 @@ export class QuizApplication {
             scope.append(card);
         }
         if (!state.data.packages.length) scope.append(element('p', '題庫がない。entryを追加するか、草稿を作成できる。'));
-        const controls = element('section', '', 'panel'); controls.append(element('h2', '出題設定'));
+        const controls = element('section', '', 'panel'); controls.tabIndex = -1; controls.setAttribute('aria-label', '出題設定');
+        const controlsHeading = element('div', '', 'menu-controls-heading'); controlsHeading.append(element('h2', '出題設定')); controls.append(controlsHeading);
         controls.dataset['uiKey'] = 'menu-controls'; controls.dataset['menuScroll'] = '';
         const mode = element('select'); mode.setAttribute('aria-label', '学習・テスト');
         for (const [value, label] of [['study', '学習'], ['test', 'テスト']]) { const option = element('option', label); option.value = value ?? ''; option.selected = state.preferences.mode === value; mode.append(option); }
@@ -871,12 +874,23 @@ export class QuizApplication {
         }, capacity === 0));
         controls.append(this.button('共有URL・QRを表示', async () => { if (this.state.kind === 'ready') await this.showShare(this.state.selected); }, capacity === 0));
         for (const button of controls.querySelectorAll('button')) button.dataset['menuSelectionAction'] = '';
+        const back = this.button('出題範囲へ', () => { scope.scrollIntoView({ block: 'start', inline: 'nearest' }); scope.focus({ preventScroll: true }); });
+        back.className = 'menu-compact-navigation'; controlsHeading.append(back);
         controls.append(this.button('草稿を編集', () => this.openEditor(), this.busy));
         this.renderDraftImport(controls);
         this.renderPreferences(controls, state);
         this.renderStorage(controls);
         const widgets = this.renderWidgets(state); widgets.dataset['uiKey'] = 'menu-widgets'; widgets.dataset['menuScroll'] = '';
-        layout.append(scope, controls); this.view.append(widgets, layout);
+        const disclosure = element('details', '', 'menu-widget-disclosure');
+        // aria-labelを安定keyにする。既存gridのowner/uiKeyを変えず、旧checkpointも読める。
+        disclosure.setAttribute('aria-label', 'お気に入りと履歴');
+        disclosure.open = !matchMedia('(max-width: 900px), (max-aspect-ratio: 1/1)').matches;
+        const summary = element('summary', 'お気に入り / 更新 / 学習 / ミス'); summary.dataset['uiKey'] = 'menu-widget-toggle';
+        disclosure.append(summary, widgets);
+        const quick = element('nav', '', 'menu-quick-actions'); quick.dataset['uiKey'] = 'menu-quick-actions'; quick.setAttribute('aria-label', '出題設定への移動');
+        const selectedCount = element('p', `対象 ${capacity}問`); selectedCount.dataset['menuSelectedCount'] = '';
+        quick.append(selectedCount, this.button('出題設定へ', () => { controls.scrollIntoView({ block: 'start', inline: 'nearest' }); controls.focus({ preventScroll: true }); }));
+        layout.append(scope, controls); this.view.append(disclosure, quick, layout);
     }
 
     private renderPreferences(parent: HTMLElement, state: ReadyState): void {
