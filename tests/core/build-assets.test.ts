@@ -145,6 +145,7 @@ await test('実際のVite buildが同一versionのpage・worker・更新metadata
         await file(root, 'index.html', '<!doctype html><html><head><title>Quiz</title></head><body><script type="module" src="/src/main.ts"></script></body></html>');
         await file(root, 'src/main.ts', 'document.body.dataset.version=__APP_VERSION__;');
         await file(root, 'src/service-worker.ts', await readFile(new URL('../../src/service-worker.ts', import.meta.url), 'utf8'));
+        await file(root, 'src/core/precache-diagnostic.ts', await readFile(new URL('../../src/core/precache-diagnostic.ts', import.meta.url), 'utf8'));
         await file(root, 'public/entry.json', '{"version":3,"files":["./data/sample/math-v3.json"]}');
         await file(root, 'public/manifest.webmanifest', '{}');
         await file(root, 'data/sample/math-v3.json', await readFile(new URL('../../data/sample/math-v3.json', import.meta.url), 'utf8'));

@@ -1,4 +1,5 @@
-export {};
+import { isPrecacheDiagnostic, precacheErrorName } from './core/precache-diagnostic.ts';
+import type { PrecacheDiagnostic, PrecacheStage } from './core/precache-diagnostic.ts';
 declare const self: ServiceWorkerGlobalScope;
 declare const __APP_VERSION__: string;
 declare const __PRECACHE__: readonly Readonly<{ url: string; sha256: string; size: number }>[];
@@ -40,20 +41,46 @@ function validStaticMime(url: string, contentType: string): boolean {
         default: return false;
     }
 }
-async function install(): Promise<void> {
-    const cache = await caches.open(shellName);
+async function notifyInstallFailure(diagnostic: PrecacheDiagnostic): Promise<void> {
+    // 診断の失敗・遅延によってinstallの失敗やcleanupを置き換えない。
+    let accepting = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const send = async (): Promise<void> => {
+        const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+        if (!accepting) return;
+        for (const client of clients) if (client.url.startsWith(scope.href)) {
+            try { client.postMessage(diagnostic); } catch { /* 通知不能なclientは他のclientを妨げない。 */ }
+        }
+    };
     try {
+        await Promise.race([send().catch(() => undefined), new Promise<void>(resolve => { timer = setTimeout(resolve, 1000); })]);
+    } finally { accepting = false; if (timer !== undefined) clearTimeout(timer); }
+}
+async function install(): Promise<void> {
+    let stage: PrecacheStage = 'cache-open'; let assetPath = ''; let status = 0; let opened = false;
+    try {
+        const cache = await caches.open(shellName); opened = true;
         for (const asset of __PRECACHE__) {
+            stage = 'fetch'; status = 0;
+            const url = new URL(asset.url, scope);
+            assetPath = url.origin === scope.origin && url.pathname.startsWith(scope.pathname) ? url.pathname.slice(scope.pathname.length) : '';
             const request = new Request(new URL(asset.url, scope), { cache: 'reload', credentials: 'same-origin' });
             const response = await fetch(request);
+            stage = 'http'; status = response.status;
             if (!response.ok || response.type === 'opaque') throw new Error(`Precache HTTP error: ${asset.url}`);
+            stage = 'mime';
             if (!validStaticMime(asset.url, response.headers.get('Content-Type') ?? '')) throw new Error(`Precache MIME error: ${asset.url}`);
+            stage = 'body';
             const body = await response.clone().arrayBuffer();
+            stage = 'integrity';
             if (body.byteLength !== asset.size || await digestHex(body) !== asset.sha256) throw new Error(`Precache integrity error: ${asset.url}`);
+            stage = 'cache-put';
             await cache.put(request, response);
         }
     } catch (error) {
-        await caches.delete(shellName);
+        const diagnostic: PrecacheDiagnostic = { type: 'QUIZ_PRECACHE_FAILURE', version: __APP_VERSION__, stage, asset: assetPath, status, name: precacheErrorName(error) };
+        if (isPrecacheDiagnostic(diagnostic)) await notifyInstallFailure(diagnostic);
+        if (opened) await caches.delete(shellName);
         throw error;
     }
     // 更新はwaitingに留め、利用者が保存中・学習中でない時だけUIから適用する。

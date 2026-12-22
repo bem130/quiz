@@ -7,6 +7,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { build } from 'vite';
 import { outputFiles, precacheAssets } from '../../scripts/build-assets.ts';
+import { isPrecacheDiagnostic } from '../../src/core/precache-diagnostic.ts';
+
+declare global { interface Window { pwaInstallDiagnostics: unknown[]; pwaRepeatedFailure: Promise<void> } }
+async function captureInstallDiagnostics(page: Page): Promise<readonly string[]> {
+    const warnings: string[] = [];
+    page.on('console', message => { if (message.type() === 'warning') warnings.push(message.text()); });
+    await page.addInitScript(() => {
+        window.pwaInstallDiagnostics = [];
+        navigator.serviceWorker.addEventListener('message', event => { const data: unknown = event.data; window.pwaInstallDiagnostics.push(data); });
+    });
+    return warnings;
+}
+async function expectInstallDiagnostic(page: Page, warnings: readonly string[], stage: string, asset: string): Promise<void> {
+    await expect.poll(() => page.evaluate(() => window.pwaInstallDiagnostics).then(items => items.filter(isPrecacheDiagnostic))).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'QUIZ_PRECACHE_FAILURE', stage, asset, status: 200, name: 'Error' })
+    ]));
+    await expect.poll(() => warnings.some(text => text.startsWith('Quiz precache failure'))).toBe(true);
+}
 
 async function ready(page: Page): Promise<void> {
     await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeVisible();
@@ -160,7 +178,7 @@ async function nextVersion(original: string, output: string, version: string): P
         build: { outDir: output, emptyOutDir: false, target: 'es2022', lib: { entry: path.resolve('src/service-worker.ts'), formats: ['iife'], name: 'QuizServiceWorker', fileName: () => 'sw.js' } }
     });
 }
-type VersionServer = Readonly<{ baseURL: string; nextVersion: string; editorAsset: string; mimeAsset: string; mimeAssetHash: string; requests: readonly string[]; publish(): void; breakInstall(): void; breakMimeInstall(): void; repairInstall(): void; denyAsset(asset: string): void; holdData(): void; releaseData(): void; close(): Promise<void> }>;
+type VersionServer = Readonly<{ baseURL: string; nextVersion: string; editorAsset: string; integrityAsset: string; mimeAsset: string; mimeAssetHash: string; requests: readonly string[]; publish(): void; breakInstall(): void; breakMimeInstall(): void; repairInstall(): void; denyAsset(asset: string): void; holdData(): void; releaseData(): void; close(): Promise<void> }>;
 async function versionServer(): Promise<VersionServer> {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'quiz-pwa-update-'));
     const original = path.resolve('dist'); const next = path.join(directory, 'next');
@@ -211,7 +229,7 @@ async function versionServer(): Promise<VersionServer> {
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('server address missing');
     return {
-        baseURL: `http://127.0.0.1:${address.port}/quiz/`, nextVersion: nextId, editorAsset, mimeAsset, mimeAssetHash, requests,
+        baseURL: `http://127.0.0.1:${address.port}/quiz/`, nextVersion: nextId, editorAsset, integrityAsset: fontAsset, mimeAsset, mimeAssetHash, requests,
         publish() { current = next; }, breakInstall() { brokenInstall = true; current = next; }, breakMimeInstall() { brokenMime = true; current = next; },
         repairInstall() { brokenInstall = false; brokenMime = false; denied.clear(); }, denyAsset(asset) { denied.add(asset); },
         holdData() { dataGate = new Promise<void>(resolve => { releaseData = resolve; }); },
@@ -426,6 +444,7 @@ for (const failure of ['integrity', 'worker404', 'mime'] as const) {
     test(`新版の${failure === 'integrity' ? 'install整合性検査' : failure === 'mime' ? 'install MIME検査' : 'worker取得'}が失敗しても旧版を維持する`, async ({ page, context }) => {
         const server = await versionServer();
         try {
+            const warnings = await captureInstallDiagnostics(page);
             await page.goto(server.baseURL); await ready(page);
             await expect(page.getByRole('button', { name: '新しいアプリ版を適用', exact: true, includeHidden: true })).toHaveCount(0);
             const oldScript = await page.locator('script[type=module][src]').getAttribute('src');
@@ -453,6 +472,7 @@ for (const failure of ['integrity', 'worker404', 'mime'] as const) {
                     return redundant;
                 });
                 expect(result).toBe('redundant');
+                await expectInstallDiagnostic(page, warnings, failure === 'mime' ? 'mime' : 'integrity', failure === 'mime' ? server.mimeAsset : server.integrityAsset);
             } else {
                 server.publish(); server.denyAsset('sw.js');
                 const requestedBefore = server.requests.length;
@@ -464,9 +484,21 @@ for (const failure of ['integrity', 'worker404', 'mime'] as const) {
             await expect(page.getByRole('button', { name: '新しいアプリ版を適用', exact: true, includeHidden: true })).toHaveCount(0);
             const retry = page.getByRole('button', { name: 'オフライン・更新の準備を再試行', exact: true });
             await expect(retry).toBeVisible();
+            if (failure !== 'worker404') await page.evaluate(async () => {
+                const registration = await navigator.serviceWorker.getRegistration();
+                if (!registration) throw new Error('SW registration missing');
+                window.pwaRepeatedFailure = new Promise<void>(resolve => {
+                    registration.addEventListener('updatefound', () => {
+                        const worker = registration.installing;
+                        if (worker) worker.addEventListener('statechange', () => { if (worker.state === 'redundant') resolve(); });
+                    }, { once: true });
+                });
+            });
             const version = page.waitForResponse(response => response.url() === `${server.baseURL}app-version.json` && response.status() === 200);
             await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
             await (await version).finished();
+            // installing:none before updatefound does not mean the repeated update finished.
+            if (failure !== 'worker404') await page.evaluate(() => window.pwaRepeatedFailure);
             await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
             await expect.poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.installing?.state ?? 'none')).toBe('none');
             await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
@@ -499,11 +531,13 @@ for (const failure of ['integrity', 'worker404'] as const) {
 test(`初回の${failure === 'integrity' ? 'install整合性検査' : 'register取得'}失敗を表示し、オンライン利用と保存データを保持して再試行できる`, async ({ page }) => {
     const server = await versionServer();
     try {
+        const warnings = await captureInstallDiagnostics(page);
         if (failure === 'integrity') server.breakInstall();
         else { server.publish(); server.denyAsset('sw.js'); }
         await page.goto(server.baseURL);
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         await expect(page.getByRole('status')).toContainText('オフライン用の準備を完了できない');
+        if (failure === 'integrity') await expectInstallDiagnostic(page, warnings, 'integrity', server.integrityAsset);
         await expect(page.getByRole('button', { name: '新しいアプリ版を適用', exact: true, includeHidden: true })).toHaveCount(0);
         const before = await storedRows(page, 'users');
         const failed = await page.evaluate(async () => {

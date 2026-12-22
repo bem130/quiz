@@ -31,6 +31,7 @@ import { finishReasonLabel, resultLabel } from './result-labels.ts';
 import { buildCompactResult, formatCompactResult } from '../core/compact-result.ts';
 import type { CompactSourceInput } from '../core/compact-result.ts';
 import { createResultProvenanceResolver } from './result-provenance.ts';
+import { installPrecacheDiagnostics } from './precache-diagnostics.ts';
 
 type LoadedPackage = Readonly<{ record: PackageRecord; quiz: QuizFile; prepared: PreparedQuiz }>;
 type Preferences = Readonly<{ theme: 'light' | 'dark' | 'black'; font: 'sans' | 'serif'; scale: number; mode: 'study' | 'test'; completion: 'questions' | 'time' | 'drain'; count: number; minutes: number }>;
@@ -133,6 +134,7 @@ export class QuizApplication {
         }));
         host.replaceChildren(header, this.message, this.view);
         installTouchActivationGuard(host);
+        installPrecacheDiagnostics(new URL(`${import.meta.env.BASE_URL}sw.js`, document.baseURI));
         this.syncThemeControls();
         this.view.addEventListener('compositionstart', () => { if (this.state.kind === 'ready' && this.state.screen.kind === 'menu') this.menuComposing = true; });
         this.view.addEventListener('compositionend', () => {
