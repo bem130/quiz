@@ -25,11 +25,13 @@ import { currentPublishedPage, publishedPages } from './published-sharing.ts';
 import type { PublishedPages } from './published-sharing.ts';
 import { clearAppCache } from './cache-reset.ts';
 import { captureMenuUi, restoreMenuUi } from './menu-ui-state.ts';
+import { checkpointMenuReload, clearMenuReload, readMenuReload, restoreMenuReload } from './menu-reload.ts';
 import { installTouchActivationGuard } from './touch-activation.ts';
 import { finishReasonLabel, resultLabel } from './result-labels.ts';
 import { buildCompactResult, formatCompactResult } from '../core/compact-result.ts';
 import type { CompactSourceInput } from '../core/compact-result.ts';
 import { createResultProvenanceResolver } from './result-provenance.ts';
+import { installPrecacheDiagnostics } from './precache-diagnostics.ts';
 
 type LoadedPackage = Readonly<{ record: PackageRecord; quiz: QuizFile; prepared: PreparedQuiz }>;
 type Preferences = Readonly<{ theme: 'light' | 'dark' | 'black'; font: 'sans' | 'serif'; scale: number; mode: 'study' | 'test'; completion: 'questions' | 'time' | 'drain'; count: number; minutes: number }>;
@@ -109,6 +111,8 @@ export class QuizApplication {
     private menuComposing = false;
     private pendingMenuRender = false;
     private discardMenuUi = false;
+    private menuReloadReady = false;
+    private menuReloadCleanup: (() => void) | null = null;
     private menuPatternCounts = new Map<string, number>();
     private readonly resultProvenance = createResultProvenanceResolver();
     private resultLookup: Option<AbortController> = none;
@@ -130,6 +134,7 @@ export class QuizApplication {
         }));
         host.replaceChildren(header, this.message, this.view);
         installTouchActivationGuard(host);
+        installPrecacheDiagnostics(new URL(`${import.meta.env.BASE_URL}sw.js`, document.baseURI));
         this.syncThemeControls();
         this.view.addEventListener('compositionstart', () => { if (this.state.kind === 'ready' && this.state.screen.kind === 'menu') this.menuComposing = true; });
         this.view.addEventListener('compositionend', () => {
@@ -137,10 +142,15 @@ export class QuizApplication {
             requestAnimationFrame(() => { if (this.pendingMenuRender && !this.menuComposing) { this.pendingMenuRender = false; this.render(); } });
         });
         window.addEventListener('beforeunload', (event) => {
+            this.checkpointMenu();
             if ((this.editor.kind === 'some' && this.editor.value.isDirty()) || this.isSaving()) { event.preventDefault(); event.returnValue = ''; }
         });
         document.addEventListener('keydown', (event) => this.keyboard(event));
-        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this.run(() => this.checkUpdate()); });
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') this.run(() => this.checkUpdate());
+            else this.checkpointMenu();
+        });
+        window.addEventListener('pagehide', () => this.checkpointMenu());
         window.setInterval(() => this.run(() => this.tick()), 1000);
     }
 
@@ -162,7 +172,11 @@ export class QuizApplication {
     private isSaving(): boolean { return this.state.kind === 'ready' && this.state.screen.kind === 'playing' && this.state.screen.session.phase.kind === 'saving'; }
 
     async start(): Promise<void> {
+        this.menuReloadCleanup?.();
         const incoming = new URL(location.href);
+        const menuReload = readMenuReload(history.state, incoming.href);
+        this.menuReloadReady = false;
+        let menuReloadInteracted = false;
         const incomingScope = incoming.searchParams.get('scope');
         const incomingEntries = sharedEntries(incoming.searchParams, document.baseURI);
         const registry = publishedPages(document.querySelector('meta[name="quiz-share-pages"]')?.getAttribute('content') ?? null, new URL(import.meta.env.BASE_URL, location.origin).href);
@@ -184,6 +198,16 @@ export class QuizApplication {
             if (connection.kind === 'some') connection.value.close();
             return true;
         };
+        const inputTypes = ['pointerdown', 'keydown', 'wheel'];
+        const interacted = (): void => { menuReloadInteracted = true; };
+        const stopTracking = (): void => {
+            for (const type of inputTypes) document.removeEventListener(type, interacted, true);
+            if (this.menuReloadCleanup === stopTracking) this.menuReloadCleanup = null;
+        };
+        if (menuReload !== null) {
+            for (const type of inputTypes) document.addEventListener(type, interacted, { capture: true, passive: true });
+            this.menuReloadCleanup = stopTracking;
+        }
         try {
         await this.preferencesQueue;
         if (superseded()) return;
@@ -236,12 +260,24 @@ export class QuizApplication {
             } else if (page.kind === 'none' && receivedShared) this.state = { ...this.state, selected: [...received].filter(id => valid.has(id)) };
             this.render();
         }
+        if (this.state.kind === 'ready' && this.state.screen.kind === 'menu') {
+            if (!menuReloadInteracted) restoreMenuReload(this.view, menuReload, this.state.data.userId);
+            this.menuReloadReady = true;
+        }
+        stopTracking();
         await this.registerWorker();
         } catch (error) {
             if (superseded()) return;
             this.state = { kind: 'error', message: error instanceof Error ? error.message : '起動処理を完了できない。' };
             this.render();
-        }
+        } finally { stopTracking(); }
+    }
+
+    private checkpointMenu(): void {
+        if (!this.menuReloadReady) return;
+        if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu') { clearMenuReload(); return; }
+        if (this.busy || this.replacingPreferences || this.discardMenuUi) return;
+        checkpointMenuReload(this.view, location.href, this.state.data.userId);
     }
 
     private async readData(): Promise<Result<Data, string>> {
@@ -338,6 +374,7 @@ export class QuizApplication {
         const result = await this.readData();
         if (!result.ok) { this.inform(result.error); return; }
         if (this.state.kind !== 'ready') return;
+        if (this.state.data.userId !== result.value.userId) { this.discardMenuUi = true; clearMenuReload(); }
         const valid = new Set(result.value.packages.flatMap((item) => item.prepared.candidates.map((candidate) => candidate.patternId)));
         this.state = { ...this.state, data: result.value, selected: this.state.selected.filter((id) => valid.has(id)) };
         if (this.state.screen.kind !== 'editor') this.render();
@@ -897,9 +934,11 @@ export class QuizApplication {
             if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.busy) return;
             if (!confirm('このアプリのoffline cacheを削除して再起動する。IndexedDBの草稿・ユーザー・学習記録は保持する。再取得には通信が必要である。よいか。')) return;
             if (!('caches' in globalThis) || !('serviceWorker' in navigator)) { this.inform('この環境ではoffline cache操作を利用できない。'); return; }
-            const result = await clearAppCache(new URL(import.meta.env.BASE_URL, location.origin).href, caches, navigator.serviceWorker);
-            if (!result.ok) { this.inform(result.error); return; }
-            location.reload();
+            try {
+                const result = await clearAppCache(new URL(import.meta.env.BASE_URL, location.origin).href, caches, navigator.serviceWorker);
+                if (!result.ok) { this.inform(result.error); return; }
+                location.reload();
+            } catch { this.inform('この環境ではoffline cache操作を利用できない。'); }
         }, this.busy));
         parent.append(settings);
     }
@@ -935,6 +974,7 @@ export class QuizApplication {
                 const preferences = await db.value.getSetting('preferences');
                 if (this.state.kind === 'ready' && preferences.ok) this.state = { ...this.state, preferences: preferences.value.kind === 'some' ? preferencesFrom(preferences.value.value) : DEFAULTS };
                 this.discardMenuUi = true;
+                clearMenuReload();
                 await this.refreshData(); this.inform('バックアップを復元した。別のタブは再読み込みが必要である。');
             });
         }));
@@ -946,6 +986,7 @@ export class QuizApplication {
                 const cleared = await db.value.clearAll(); if (!cleared.ok) { this.inform(cleared.error.message); return; }
                 if (this.state.kind === 'ready') this.state = { ...this.state, preferences: DEFAULTS, selected: [] };
                 this.discardMenuUi = true;
+                clearMenuReload();
                 await this.refreshData(); this.inform('新サイトの全保存データを削除した。');
             });
         }, this.busy || this.replacingPreferences));
@@ -1398,10 +1439,13 @@ export class QuizApplication {
     }
     private async registerWorker(): Promise<void> {
         if (!('serviceWorker' in navigator) || import.meta.env.DEV) return;
+        let initial = true;
         try {
-            const registration = await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
+            const workers = navigator.serviceWorker;
+            initial = workers.controller === null;
+            const registration = await workers.register(`${import.meta.env.BASE_URL}sw.js`);
             this.observeWorker(registration);
-        } catch { this.workerFailed(navigator.serviceWorker.controller === null); }
+        } catch { this.workerFailed(initial); }
     }
     private async checkUpdate(): Promise<void> {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || import.meta.env.DEV) return;
@@ -1421,18 +1465,19 @@ export class QuizApplication {
     }
     private async retryWorker(): Promise<void> {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.isSaving() || (this.editor.kind === 'some' && this.editor.value.isDirty())) { this.inform('学習・編集を終了してから準備を再試行する。'); return; }
-        const initial = this.updateState.kind === 'failed' ? this.updateState.initial : navigator.serviceWorker.controller === null;
+        const previous = this.updateState;
+        if (previous.kind !== 'failed') return;
         this.setUpdateState({ kind: 'preparing' }, 'オフライン・更新の準備を再試行している。');
         try {
             const registration = await navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`);
             this.observeWorker(registration);
             if (!registration.installing && !registration.waiting) { await registration.update(); this.observeWorker(registration); }
             if (this.updateState.kind === 'idle') this.inform('オフライン・更新の準備を確認した。現在の版を引き続き利用できる。');
-        } catch { this.workerFailed(initial); }
+        } catch { this.workerFailed(previous.initial); }
     }
     private applyUpdate(): void {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.isSaving() || (this.editor.kind === 'some' && this.editor.value.isDirty())) { this.inform('学習・編集を終了してから更新する。'); return; }
-        if (this.updateState.kind === 'reload') { location.reload(); return; }
+        if (this.updateState.kind === 'reload') { this.checkpointMenu(); location.reload(); return; }
         if (this.updateState.kind !== 'ready') return;
         const { registration, worker } = this.updateState;
         if (registration.waiting !== worker || worker.state !== 'installed') { this.refreshWorkerState(registration); return; }
@@ -1440,11 +1485,14 @@ export class QuizApplication {
         const reload = (): void => {
             // apply待ちの短い間に別の操作を始めた場合も、保存中・編集中の画面は破棄しない。
             if (this.state.kind === 'ready' && this.state.screen.kind === 'menu' && !this.isSaving() &&
-                (this.editor.kind === 'none' || !this.editor.value.isDirty())) location.reload();
+                (this.editor.kind === 'none' || !this.editor.value.isDirty())) { this.checkpointMenu(); location.reload(); }
             else this.setUpdateState({ kind: 'reload' }, '新しい版が有効になった。学習・編集を終了してからページを開き直せる。');
         };
-        navigator.serviceWorker.addEventListener('controllerchange', reload, { once: true });
-        try { worker.postMessage({ type: 'SKIP_WAITING' }); }
-        catch { navigator.serviceWorker.removeEventListener('controllerchange', reload); this.workerFailed(false); }
+        try {
+            const workers = navigator.serviceWorker;
+            workers.addEventListener('controllerchange', reload, { once: true });
+            try { worker.postMessage({ type: 'SKIP_WAITING' }); }
+            catch (error) { workers.removeEventListener('controllerchange', reload); throw error; }
+        } catch { this.workerFailed(false); }
     }
 }

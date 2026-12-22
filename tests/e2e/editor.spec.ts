@@ -119,11 +119,13 @@ test('JSONプレビューのsourceクリックでMonacoの対応位置へ移動�
     await expect(page.getByRole('textbox', { name: '問題JSONの編集' })).toBeFocused();
 });
 
-test('JSON workerを同じoriginから読み込み、CDNなしで編集を初期化する', async ({ page }) => {
+test('JSON workerを同じoriginから読み込み、CDNなしで編集を初期化する', async ({ page, baseURL }) => {
+    if (baseURL === undefined) throw new Error('検証用baseURLがない');
+    const origin = new URL(baseURL).origin;
     const workers: string[] = [];
     const external: string[] = [];
     page.on('worker', (worker) => workers.push(worker.url()));
-    page.on('request', (request) => { if (!request.url().startsWith('http://127.0.0.1:5173/')) external.push(request.url()); });
+    page.on('request', (request) => { if (new URL(request.url()).origin !== origin) external.push(request.url()); });
     await open(page);
     await expect.poll(() => workers.some((url) => url.includes('json.worker'))).toBe(true);
     expect(workers.every((url) => /(?:json|editor)\.worker/u.test(url))).toBe(true);
