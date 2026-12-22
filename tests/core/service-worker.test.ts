@@ -21,7 +21,10 @@ class MemoryCache {
     }
     put(request: Request | string, response: Response): Promise<void> {
         const actual = typeof request === 'string' ? new Request(request) : request;
-        this.entries.set(actual.url, response.clone()); this.requestHeaders.set(actual.url, new Headers(actual.headers)); return Promise.resolve();
+        const retained = response.clone();
+        // Native Cache.put atomically replaces and appends the matching entry.
+        this.entries.delete(actual.url); this.entries.set(actual.url, retained);
+        this.requestHeaders.set(actual.url, new Headers(actual.headers)); return Promise.resolve();
     }
     delete(request: Request | string): Promise<boolean> {
         const url = typeof request === 'string' ? request : request.url;
@@ -274,6 +277,52 @@ await test('他originやscope外のHTML navigationをローカルindex/共有HTM
         worker.events.get('fetch')?.({ request: navigation(url), respondWith() { intercepted = true; } });
         assert.equal(intercepted, false);
     }
+});
+
+await test('出典照合のno-store API/rawは32枠を使わず通常題庫とSVGのofflineを保持する', async () => {
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], request => {
+        const url = typeof request === 'string' ? request : request.url;
+        return Promise.resolve(new Response(url.endsWith('.svg') ? '<svg/>' : '{"retained":true}',
+            { headers: { 'Content-Type': url.endsWith('.svg') ? 'image/svg+xml' : 'application/json' } }));
+    });
+    for (let index = 0; index < 31; index++) await worker.request(new Request(`https://arbitrary.test/quiz/${index}.json`));
+    const svg = new Request('https://arbitrary.test/diagram.svg'); await worker.request(svg);
+    const data = [...worker.caches.values.values()].at(0); assert.ok(data);
+    const before = (await data.keys()).map(request => request.url);
+    for (const url of ['https://api.github.com/repos/example/repo/commits?per_page=1', `https://raw.githubusercontent.com/example/repo/${'a'.repeat(40)}/quiz.json`]) {
+        assert.equal((await worker.request(new Request(url, { cache: 'no-store' }))).status, 200);
+    }
+    assert.deepEqual((await data.keys()).map(request => request.url), before);
+    const offline = await workerHarness('v1', worker.caches); offline.setOffline(true);
+    assert.equal(await (await offline.request(new Request(before[0] ?? 'https://arbitrary.test/missing'))).text(), '{"retained":true}');
+    assert.equal(await (await offline.request(svg)).text(), '<svg/>');
+    assert.equal((await offline.request(new Request(before[0] ?? 'https://arbitrary.test/missing', { cache: 'no-store' }))).type, 'error');
+});
+
+await test('put失敗でも前回の有効dataを失わず、成功時だけ内容を置き換える', async () => {
+    let revision = 1;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => Promise.resolve(new Response(JSON.stringify({ revision }), { headers: { 'Content-Type': 'application/json' } })));
+    const request = new Request('https://arbitrary.test/replacement.json'); await worker.request(request);
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    const put = cache.put.bind(cache);
+    cache.put = () => Promise.reject(new DOMException('injected quota failure', 'QuotaExceededError'));
+    revision = 2;
+    assert.equal(await (await worker.request(request)).text(), '{"revision":2}');
+    assert.equal(await (await cache.match(request))?.text(), '{"revision":1}');
+    cache.put = put;
+    await worker.request(request);
+    assert.equal(await (await cache.match(request))?.text(), '{"revision":2}');
+});
+
+await test('put単独の置換でも更新した題庫を末尾として32枠の削除対象から保護する', async () => {
+    const worker = await workerHarness();
+    for (let index = 0; index < 32; index++) await worker.request(new Request(`https://arbitrary.test/${index}.json`));
+    await worker.request(new Request('https://arbitrary.test/0.json'));
+    await worker.request(new Request('https://arbitrary.test/32.json'));
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    assert.ok(await cache.match('https://arbitrary.test/0.json'));
+    assert.equal(await cache.match('https://arbitrary.test/1.json'), undefined);
+    assert.equal((await cache.keys()).length, 32);
 });
 
 await test('既知共有HTMLのcurrent cacheが失われてもindexや旧版headで成功を偽装しない', async () => {

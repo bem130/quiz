@@ -106,7 +106,9 @@ async function cacheData(request: Request, response: Response): Promise<void> {
     } finally { clearTimeout(timeout); if (!complete) cancel(); reader.releaseLock(); }
     if (!complete || expired) return;
     const cache = await caches.open(dataName);
-    await cache.delete(request); await cache.put(request, cachedResponse);
+    // put replaces matching entries atomically. A preceding delete would lose
+    // the last usable response if replacement fails (for example, quota).
+    await cache.put(request, cachedResponse);
     const keys = await cache.keys();
     for (const key of keys.slice(0, Math.max(0, keys.length - MAX_DATA_ENTRIES))) await cache.delete(key);
 }
@@ -151,6 +153,9 @@ async function route(request: Request, background: (task: Promise<void>) => void
         if (retained) return retained;
     }
     const data = documentData || (request.destination === '' && !knownAssets.has(url.href));
+    // Provenance checks explicitly request fresh, non-retained responses.
+    // Ordinary quiz/SVG fetches keep the existing network-first offline path.
+    if (data && request.cache === 'no-store') return fetch(request).catch(() => Response.error());
     if (data) return networkFirst(request, background);
     return await findStatic(request) ?? fetch(request);
 }

@@ -6,6 +6,7 @@ import { cp, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { build } from 'vite';
+import { stripTypeScriptTypes } from 'node:module';
 import { outputFiles, precacheAssets } from '../../scripts/build-assets.ts';
 
 async function ready(page: Page): Promise<void> {
@@ -557,4 +558,80 @@ test('native IndexedDBのschema1をschema2へ更新してもユーザーと草�
         await page.getByRole('button', { name: 'retained.json', exact: true }).click();
         await expect(page.getByLabel('問題プレビュー', { exact: true })).toContainText('schema1から保持した題庫');
     } finally { await server.close(); }
+});
+
+/** Native Cache/FetchEvent observation only: every operation still calls the
+ * browser API. Empty precache keeps this data-path fixture independent of UI. */
+async function dataWorkerServer(): Promise<Readonly<{ baseURL: string; invalidVary(value: boolean): void; unavailable(value: boolean): void; close(): Promise<void> }>> {
+    let badVary = false; let failed = false;
+    const source = stripTypeScriptTypes(await readFile('src/service-worker.ts', 'utf8')).replace(/export\s*\{\s*\};?/u, '');
+    const script = `const __APP_VERSION__='data-cache-native-test';const __PRECACHE__=[];
+const observeWaitUntil=ExtendableEvent.prototype.waitUntil;
+ExtendableEvent.prototype.waitUntil=function(task){
+ const result=observeWaitUntil.call(this,task);
+ if(this instanceof FetchEvent){const url=this.request.url;Promise.resolve(task).then(()=>{},()=>{}).then(()=>self.clients.matchAll({type:'window'})).then(clients=>clients.forEach(client=>client.postMessage({type:'DATA_TEST_SETTLED',url})));}
+ return result;
+};\n${source}`;
+    const server = createServer((request, response) => {
+        const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+        if (url.pathname === '/quiz/') { response.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>Native data cache</title>'); return; }
+        if (url.pathname === '/quiz/sw.js') { response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' }).end(script); return; }
+        if (!['/data/quiz.json', '/data/figure.svg', '/api/commits', '/raw/quiz.json'].includes(url.pathname)) { response.writeHead(404).end(); return; }
+        const svg = url.pathname.endsWith('.svg');
+        response.writeHead(failed ? 503 : 200, { 'Content-Type': svg ? 'image/svg+xml' : 'application/json',
+            ...(badVary ? { Vary: '*' } : {}) });
+        response.end(svg ? '<svg xmlns="http://www.w3.org/2000/svg"/>' : JSON.stringify({ revision: badVary ? 2 : 1 }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address(); if (!address || typeof address === 'string') throw new Error('native cache fixture missing address');
+    return { baseURL: `http://127.0.0.1:${address.port}/quiz/`, invalidVary(value) { badVary = value; }, unavailable(value) { failed = value; },
+        close: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) };
+}
+
+async function nativeDataFetch(page: Page, path: string, cache: RequestCache = 'default'): Promise<Readonly<{ status: number; text: string; error: boolean }>> {
+    return page.evaluate(async ({ path, cache }) => {
+        const url = new URL(path, location.href).href;
+        let cleanup = (): void => undefined;
+        const settled = new Promise<void>(resolve => {
+            const listener = (event: MessageEvent<unknown>): void => {
+                const value = event.data;
+                if (typeof value === 'object' && value !== null && 'type' in value && value.type === 'DATA_TEST_SETTLED' && 'url' in value && value.url === url) {
+                    navigator.serviceWorker.removeEventListener('message', listener); resolve();
+                }
+            };
+            cleanup = () => navigator.serviceWorker.removeEventListener('message', listener);
+            navigator.serviceWorker.addEventListener('message', listener);
+        });
+        const response = await fetch(url, { cache }).then(async result => ({ status: result.status, text: await result.text(), error: false }), () => ({ status: 0, text: '', error: true }));
+        // A browser may reject an offline no-store request before dispatching
+        // FetchEvent, so there is no worker lifetime message in that case.
+        if (!response.error) await settled;
+        cleanup(); return response;
+    }, { path, cache });
+}
+
+test('native data cacheはno-store照合を保存せず、拒否されるputでも旧題庫とSVGのofflineを保つ', async ({ page, context }) => {
+    const server = await dataWorkerServer();
+    try {
+        await page.goto(server.baseURL);
+        await page.evaluate(async () => { await navigator.serviceWorker.register('sw.js'); await navigator.serviceWorker.ready; });
+        await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+        await nativeDataFetch(page, '/data/quiz.json'); await nativeDataFetch(page, '/data/figure.svg');
+        const entries = (): Promise<readonly string[]> => page.evaluate(async () => {
+            const name = (await caches.keys()).find(name => name.endsWith(':data:v1')); if (!name) return [];
+            return (await (await caches.open(name)).keys()).map(request => request.url);
+        });
+        const before = await entries(); expect(before).toHaveLength(2);
+        await nativeDataFetch(page, '/api/commits', 'no-store'); await nativeDataFetch(page, '/raw/quiz.json', 'no-store');
+        expect(await entries()).toEqual(before);
+        server.invalidVary(true);
+        expect(await nativeDataFetch(page, '/data/quiz.json')).toMatchObject({ status: 200, text: '{"revision":2}' });
+        server.invalidVary(false); server.unavailable(true);
+        expect(await nativeDataFetch(page, '/data/quiz.json')).toMatchObject({ status: 200, text: '{"revision":1}' });
+        expect(await nativeDataFetch(page, '/data/quiz.json', 'no-store')).toMatchObject({ status: 503 });
+        await context.setOffline(true);
+        expect(await nativeDataFetch(page, '/data/quiz.json')).toMatchObject({ status: 200, text: '{"revision":1}' });
+        expect(await nativeDataFetch(page, '/data/figure.svg')).toMatchObject({ status: 200, error: false });
+        expect(await nativeDataFetch(page, '/data/quiz.json', 'no-store')).toMatchObject({ error: true });
+    } finally { await context.setOffline(false); await server.close(); }
 });
