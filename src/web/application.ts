@@ -34,6 +34,7 @@ import { buildCompactResult, formatCompactResult } from '../core/compact-result.
 import type { CompactSourceInput } from '../core/compact-result.ts';
 import { createResultProvenanceResolver } from './result-provenance.ts';
 import { installPrecacheDiagnostics } from './precache-diagnostics.ts';
+import { appendResultList } from './result-list.ts';
 import { createScaleControl, SCALE_PRESETS, validScale } from './ui-scale.ts';
 
 type LoadedPackage = Readonly<{ record: PackageRecord; quiz: QuizFile; prepared: PreparedQuiz }>;
@@ -122,6 +123,7 @@ export class QuizApplication {
     private menuPatternCounts = new Map<string, number>();
     private readonly resultProvenance = createResultProvenanceResolver();
     private resultLookup: Option<AbortController> = none;
+    private resultListCleanup: (() => void) | null = null;
 
     constructor(host: HTMLElement) {
         this.host = host;
@@ -578,6 +580,7 @@ export class QuizApplication {
     }
 
     private render(): void {
+        this.resultListCleanup?.(); this.resultListCleanup = null;
         if (this.state.kind !== 'ready') this.figureZoom.reset();
         if (this.resultLookup.kind === 'some') this.resultLookup.value.abort();
         this.resultLookup = none;
@@ -1353,8 +1356,7 @@ export class QuizApplication {
         panel.append(this.button('同じ設定で再挑戦', () => this.begin()), this.button('間違えた問題を再挑戦', () => this.begin(some(retryCandidates(session))), retryCandidates(session).length === 0));
         this.resultCopy(session, panel);
         panel.append(this.button('メニューへ', async () => { if (this.state.kind === 'ready') this.state = { ...this.state, screen: { kind: 'menu' } }; await this.refreshData(); }));
-        const list = element('ol');
-        for (const entry of session.history) {
+        this.resultListCleanup = appendResultList(panel, session.history, entry => {
             const item = element('li', '', 'result-item');
             const outcome = element('p', resultLabel(entry.attempt.result, entry.selection), 'result-outcome'); item.append(outcome);
             const loadedForContext = this.state.kind === 'ready' ? this.state.data.packages.find((loaded) => loaded.record.id === entry.question.packageId) : undefined;
@@ -1380,9 +1382,8 @@ export class QuizApplication {
                 if (nearest) { item.append(element('p', '近いと思った選択肢（正誤判定なし）:')); const root = renderTokens(nearest.tokens, nearest.row, { ...context, answer: none }); item.append(root); regions.push({ root, source: this.sourceInfo(entry.question, nearest.row) }); }
             }
             item.append(this.textTools(regions, session.record.id));
-            list.append(item);
-        }
-        panel.append(list);
+            return item;
+        });
         const buffer = element('details'); buffer.append(element('summary', '収集したRuby Buffer'));
         const json = element('textarea'); json.readOnly = true; json.rows = 6; json.setAttribute('aria-label', 'Ruby Buffer JSON');
         json.dataset['rubyBuffer'] = 'true';
