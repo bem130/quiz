@@ -1,11 +1,12 @@
 import { sanitizeSvg } from '../../src/web/svg.ts';
+import type { Palette } from '../../src/core/model.ts';
 import { none, some } from '../../src/core/result.ts';
 
 export type SvgTestResult = Readonly<{ ok: boolean; detail: string }>;
 export type SvgBounds = Readonly<{ x: number; y: number; width: number; height: number; ratio: number; viewportWidth: number; viewportHeight: number; scrollWidth: number }>;
 export type SvgTestApi = Readonly<{
     mount: (source: string, alt: string, fontSize?: number) => SvgTestResult;
-    append: (source: string, alt: string) => SvgTestResult;
+    append: (source: string, alt: string, palette?: Palette) => SvgTestResult;
     bounds: () => SvgBounds;
     smiles: (value: string, fontSize?: number, limits?: Readonly<{ maxHeightEm: number; maxHeightPx: number; zoomPadding: number }>) => Promise<SvgTestResult>;
 }>;
@@ -14,8 +15,8 @@ declare global { interface Window { svgTest: SvgTestApi } }
 const fixture = document.getElementById('fixture');
 if (!(fixture instanceof HTMLElement)) throw new Error('検証領域が存在しない。');
 const host = fixture;
-function append(source: string, alt: string): SvgTestResult {
-    const result = sanitizeSvg(source, alt);
+function append(source: string, alt: string, palette?: Palette): SvgTestResult {
+    const result = sanitizeSvg(source, alt, palette);
     if (!result.ok) return { ok: false, detail: result.error.detail };
     host.append(result.value);
     return { ok: true, detail: '' };
