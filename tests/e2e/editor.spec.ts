@@ -169,3 +169,12 @@ test('別タブの更新を上書きせず、競合した内容を別名で保�
     await expect.poll(() => page.evaluate(() => window.editorHarness.savedText('rescued.json'))).toBe(mine);
     expect(await page.evaluate(() => window.editorHarness.savedText('a.json'))).toBe(theirs);
 });
+
+test('高度編集のMarkdownヘルプは装飾を保ち、入力欄は追加しない', async ({ page }) => {
+    await open(page);
+    await page.evaluate(() => window.editorHarness.showMarkdownHelp());
+    const help = page.locator('.monaco-hover').filter({ hasText: '題庫の説明' });
+    await expect(help.locator('strong')).toHaveText('題庫の説明');
+    await expect(help).toContainText('見出し');
+    await expect(help.locator('input')).toHaveCount(0);
+});

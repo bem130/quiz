@@ -8,6 +8,7 @@ export type EditorHarness = Readonly<{
     ready: boolean;
     setText(text: string): void;
     getText(): string;
+    showMarkdownHelp(): Promise<void>;
     isDirty(): boolean;
     savedText(id: string): Promise<string>;
     updateExternally(id: string, text: string): Promise<void>;
@@ -62,6 +63,19 @@ window.editorHarness = {
         model.setValue(text);
     },
     getText(): string { const input = host.querySelector('textarea[data-draft-input]'); return input instanceof HTMLTextAreaElement ? input.value : monaco.kind === 'some' ? monaco.value.editor.getModels().at(0)?.getValue() ?? '' : ''; },
+    async showMarkdownHelp(): Promise<void> {
+        if (monaco.kind === 'none') throw new Error('Monacoが起動していない');
+        const editor = monaco.value.editor.getEditors().at(0);
+        const action = editor?.getAction('editor.action.showHover');
+        if (!editor || !action) throw new Error('ホバー表示が使えない');
+        const provider = monaco.value.languages.registerHoverProvider('json', {
+            provideHover: () => ({ contents: [{ value: '**題庫の説明** <span title="凡例">見出し</span><input value="補足">', supportHtml: true }] })
+        });
+        editor.focus();
+        editor.setPosition({ lineNumber: 1, column: 4 });
+        editor.onDidDispose(() => provider.dispose());
+        await action.run();
+    },
     isDirty(): boolean { return controller.kind === 'some' && controller.value.isDirty(); },
     async savedText(id): Promise<string> {
         const entries = await storage.listDrafts(); if (!entries.ok) throw new Error(entries.error.message);
