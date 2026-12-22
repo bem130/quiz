@@ -276,6 +276,25 @@ await test('復元途中の容量エラーを模擬しても全storeの変更を
     assert.deepEqual(valueOf(await storage.exportBackup()), before);
 });
 
+await test('題庫の内容が同じときは日時と履歴を保持し、別タブの変更は検出する', async (context) => {
+    const { storage, factory, packageRecord, command } = await fixture();
+    const other = valueOf(await openQuizStorage('storage-test', factory));
+    context.after(() => { storage.close(); other.close(); });
+    valueOf(await storage.commitAnswer(command));
+    const previous = valueOf(await storage.exportBackup());
+    const expected = { kind: 'some', value: packageRecord.revision } as const;
+    const same = { id: packageRecord.id, source: packageRecord.source, json: quizJson(), updatedAt: 10 };
+    assert.deepEqual(valueOf(await storage.replacePackage(same, expected)), packageRecord);
+    assert.deepEqual(valueOf(await storage.exportBackup()), previous);
+    assert.equal((await storage.replacePackage({ ...same, updatedAt: -10 }, expected)).ok, false);
+    assert.equal((await storage.replacePackage({ ...same, source: 'other' }, expected)).ok, false);
+    const newer = valueOf(await other.replacePackage({ ...same, json: quizJson('変更') }, expected));
+    const conflict = await storage.replacePackage(same, expected);
+    assert.equal(conflict.ok, false);
+    if (!conflict.ok) assert.equal(conflict.error.kind, 'conflict');
+    assert.deepEqual(valueOf(await storage.listPackages()), [newer]);
+});
+
 await test('遅れて届いた旧題庫はrevision比較で拒否される', async (context) => {
     const { storage, packageRecord } = await fixture();
     context.after(() => storage.close());
