@@ -142,6 +142,13 @@ async function cacheData(request: Request, response: Response, ticket: DataTicke
         for (const key of keys.slice(0, Math.max(0, keys.length - MAX_DATA_ENTRIES))) await cache.delete(key);
     });
 }
+async function dataFallback(request: Request): Promise<Response | undefined> {
+    try {
+        const retained = await (await caches.open(dataName)).match(request);
+        if (retained) return retained;
+    } catch { /* Data storage failure must not hide a usable shell fallback. */ }
+    try { return await findStatic(request); } catch { return undefined; }
+}
 async function networkFirst(request: Request, background: (task: Promise<void>) => void): Promise<Response> {
     const ticket = beginData(request);
     let saving = false;
@@ -150,22 +157,21 @@ async function networkFirst(request: Request, background: (task: Promise<void>) 
     const abort = (): void => { controller.abort(); };
     request.signal.addEventListener('abort', abort, { once: true });
     try {
-        const cache = await caches.open(dataName);
         const response = await fetch(request, { cache: 'no-store', signal: controller.signal });
         if (response.status >= 500) {
-            const fallback = await cache.match(request) ?? await findStatic(request);
+            const fallback = await dataFallback(request);
             if (fallback) return fallback;
         }
         if (response.status === 404 || response.status === 410) await mutateData(ticket, async () => {
+            const cache = await caches.open(dataName);
             if (ticket.current()) await cache.delete(request);
-        });
+        }).catch(() => undefined);
         // 応答本文をページへ直ちに渡し、上限付き保存だけをevent lifetime内で継続する。
         saving = true;
         background(cacheData(request, response, ticket).catch(() => undefined).finally(() => ticket.finish()));
         return response;
     } catch {
-        const cache = await caches.open(dataName);
-        return await cache.match(request) ?? await findStatic(request) ?? Response.error();
+        return await dataFallback(request) ?? Response.error();
     } finally {
         clearTimeout(timeout); request.signal.removeEventListener('abort', abort);
         if (!saving) ticket.finish();
@@ -186,7 +192,7 @@ async function route(request: Request, background: (task: Promise<void>) => void
         if (!documentData && !knownAssets.has(canonical.href)) return await (await caches.open(shellName)).match(indexUrl, { ignoreVary: true }) ?? fetch(request);
     }
     if (!documentData) {
-        const retained = await findStatic(request);
+        const retained = await findStatic(request).catch(() => undefined);
         if (retained) return retained;
     }
     const data = documentData || (request.destination === '' && !knownAssets.has(url.href));

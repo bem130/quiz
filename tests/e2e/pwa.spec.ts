@@ -560,14 +560,29 @@ test('native IndexedDBのschema1をschema2へ更新してもユーザーと草�
     } finally { await server.close(); }
 });
 
-/** Native Cache/FetchEvent observation only: every operation still calls the
- * browser API. Empty precache keeps this data-path fixture independent of UI. */
+/** A tiny pinned precache isolates this data-path fixture from UI. Normal
+ * operations are native; the dedicated failure case injects storage errors. */
 async function dataWorkerServer(): Promise<Readonly<{ baseURL: string; invalidVary(value: boolean): void; unavailable(value: boolean): void;
     status(value: number): void; hold(): Readonly<{ requested: Promise<void>; release(): void }>; close(): Promise<void> }>> {
     let badVary = false; let failed = false; let status = 200;
     let holdNext = false; let requested = (): void => undefined; let release = (): void => undefined;
+    const bundled = '{"bundled":true}';
+    const precache = [{ url: 'fallback.json', size: Buffer.byteLength(bundled), sha256: createHash('sha256').update(bundled).digest('hex') }];
     const source = stripTypeScriptTypes(await readFile('src/service-worker.ts', 'utf8')).replace(/export\s*\{\s*\};?/u, '');
-    const script = `const __APP_VERSION__='data-cache-native-test';const __PRECACHE__=[];
+    const script = `const __APP_VERSION__='data-cache-native-test';const __PRECACHE__=${JSON.stringify(precache)};
+let dataTestFailure='none';const dataTestOpen=caches.open.bind(caches);const dataTestWrapped=new WeakSet();
+caches.open=async function(name){
+ if(dataTestFailure==='open'&&name.endsWith(':data:v1'))throw new Error('injected data open failure');
+ const cache=await dataTestOpen(name);
+ if(name.endsWith(':data:v1')&&!dataTestWrapped.has(cache)){
+  const match=cache.match.bind(cache),remove=cache.delete.bind(cache);
+  cache.match=(...args)=>dataTestFailure==='match'?Promise.reject(new Error('injected data match failure')):match(...args);
+  cache.delete=(...args)=>dataTestFailure==='delete'?Promise.reject(new Error('injected data delete failure')):remove(...args);
+  dataTestWrapped.add(cache);
+ }
+ return cache;
+};
+self.addEventListener('message',event=>{const value=event.data;if(value?.type==='DATA_TEST_FAILURE'){dataTestFailure=value.mode;event.source?.postMessage({type:'DATA_TEST_FAILURE_SET',id:value.id});}});
 const observeWaitUntil=ExtendableEvent.prototype.waitUntil;
 ExtendableEvent.prototype.waitUntil=function(task){
  const result=observeWaitUntil.call(this,task);
@@ -578,6 +593,7 @@ ExtendableEvent.prototype.waitUntil=function(task){
         const url = new URL(request.url ?? '/', 'http://127.0.0.1');
         if (url.pathname === '/quiz/') { response.writeHead(200, { 'Content-Type': 'text/html' }).end('<!doctype html><title>Native data cache</title>'); return; }
         if (url.pathname === '/quiz/sw.js') { response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' }).end(script); return; }
+        if (url.pathname === '/quiz/fallback.json') { response.writeHead(failed ? 503 : 200, { 'Content-Type': 'application/json' }).end(bundled); return; }
         if (!['/data/quiz.json', '/data/figure.svg', '/api/commits', '/raw/quiz.json'].includes(url.pathname)) { response.writeHead(404).end(); return; }
         if (url.pathname === '/data/quiz.json' && holdNext) {
             holdNext = false; response.writeHead(200, { 'Content-Type': 'application/json' }); response.write('{"old":true}');
@@ -665,4 +681,45 @@ for (const status of [200, 404, 500]) test(`native dataの遅延旧bodyは後続
         });
         expect(retained).toBe(status === 404 ? null : '{"revision":1}');
     } finally { release(); await server.close(); }
+});
+
+async function nativeDataFailure(page: Page, mode: 'open' | 'match' | 'delete' | 'none'): Promise<void> {
+    await page.evaluate(mode => new Promise<void>(resolve => {
+        const id = crypto.randomUUID();
+        const listener = (event: MessageEvent<unknown>): void => {
+            const value = event.data;
+            if (typeof value === 'object' && value !== null && 'type' in value && value.type === 'DATA_TEST_FAILURE_SET' && 'id' in value && value.id === id) {
+                navigator.serviceWorker.removeEventListener('message', listener); resolve();
+            }
+        };
+        navigator.serviceWorker.addEventListener('message', listener);
+        const worker = navigator.serviceWorker.controller; if (!worker) throw new Error('controller missing');
+        worker.postMessage({ type: 'DATA_TEST_FAILURE', mode, id });
+    }), mode);
+}
+
+test('native dataのstorage障害がHTTP200・404・410や静的fallbackを隠さない', async ({ page, context }) => {
+    const server = await dataWorkerServer();
+    try {
+        await page.goto(server.baseURL);
+        await page.evaluate(async () => { await navigator.serviceWorker.register('sw.js'); await navigator.serviceWorker.ready; });
+        await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+        await nativeDataFetch(page, '/data/quiz.json');
+        await nativeDataFailure(page, 'delete');
+        for (const status of [404, 410]) { server.status(status); expect((await nativeDataFetch(page, '/data/quiz.json')).status).toBe(status); }
+        server.status(200); await nativeDataFailure(page, 'open');
+        server.invalidVary(true);
+        expect(await nativeDataFetch(page, '/data/quiz.json')).toMatchObject({ status: 200, text: '{"revision":2}' });
+        server.invalidVary(false);
+        server.unavailable(true);
+        for (const mode of ['open', 'match'] as const) {
+            await nativeDataFailure(page, mode);
+            expect(await nativeDataFetch(page, 'fallback.json')).toMatchObject({ status: 200, text: '{"bundled":true}' });
+            expect((await nativeDataFetch(page, '/api/commits')).status).toBe(503);
+        }
+        await context.setOffline(true); await nativeDataFailure(page, 'open');
+        expect(await nativeDataFetch(page, 'fallback.json')).toMatchObject({ status: 200, text: '{"bundled":true}' });
+        await nativeDataFailure(page, 'none');
+        expect(await nativeDataFetch(page, '/data/quiz.json')).toMatchObject({ status: 200, text: '{"revision":1}' });
+    } finally { await context.setOffline(false); await server.close(); }
 });

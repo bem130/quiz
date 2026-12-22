@@ -418,3 +418,55 @@ await test('完了しない取得でも追跡URLは128件以下で、lease後の
     assert.equal([...worker.caches.values.values()].flatMap(cache => [...cache.entries]).length, 0);
     assert.equal(callbacks.size, 0);
 });
+
+await test('data cacheのopen失敗より先にHTTPを取得し、成功応答を返す', async () => {
+    const storage = new MemoryCaches(); const events: string[] = [];
+    const open = storage.open.bind(storage);
+    storage.open = name => { if (name.endsWith(':data:v1')) { events.push('cache'); return Promise.reject(new Error('cache unavailable')); } return open(name); };
+    const worker = await workerHarness('v1', storage, true, [], () => { events.push('http'); return Promise.resolve(new Response('{"live":true}', { headers: { 'Content-Type': 'application/json' } })); });
+    const response = await worker.request(new Request('https://arbitrary.test/live.json'));
+    assert.equal(await response.text(), '{"live":true}'); assert.equal(events[0], 'http'); assert.equal(worker.pendingData(), 0);
+});
+
+for (const status of [404, 410]) await test(`delete失敗を${status}のHTTP応答から分離し旧200へ置き換えない`, async () => {
+    let current = 200;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => Promise.resolve(new Response('wire', { status: current, headers: { 'Content-Type': 'application/json' } })));
+    const request = new Request('https://arbitrary.test/deleted.json'); await worker.request(request);
+    const cache = [...worker.caches.values.values()].at(0); assert.ok(cache);
+    cache.delete = () => Promise.reject(new Error('cache delete unavailable'));
+    current = status;
+    assert.equal((await worker.request(request)).status, status); assert.equal(worker.pendingData(), 0);
+});
+
+for (const failure of ['open', 'match'] as const) await test(`data ${failure}失敗時も5xxとofflineで静的fallbackを使う`, async () => {
+    const storage = new MemoryCaches(); let unavailable = false;
+    const worker = await workerHarness('v1', storage, true, [], () => unavailable ? Promise.reject(new Error('offline')) : Promise.resolve(new Response('unavailable', { status: 503 })));
+    const request = new Request('https://example.test/quiz/bundled.json');
+    await (await storage.open('quiz-web:%2Fquiz%2F:static:v1')).put(request, new Response('{"bundled":true}', { headers: { 'Content-Type': 'application/json' } }));
+    const data = await storage.open('quiz-web:%2Fquiz%2F:data:v1'); const open = storage.open.bind(storage);
+    if (failure === 'open') storage.open = name => name.endsWith(':data:v1') ? Promise.reject(new Error('data unavailable')) : open(name);
+    else data.match = () => Promise.reject(new Error('data match unavailable'));
+    assert.equal(await (await worker.request(request)).text(), '{"bundled":true}');
+    unavailable = true;
+    assert.equal(await (await worker.request(request)).text(), '{"bundled":true}');
+    assert.equal(worker.pendingData(), 0);
+});
+
+await test('全cache障害でも5xxは元のHTTPを返し、offlineは一回の取得失敗で終える', async () => {
+    const storage = new MemoryCaches(); storage.open = () => Promise.reject(new Error('all caches unavailable'));
+    let offline = false; let calls = 0;
+    const worker = await workerHarness('v1', storage, true, [], () => { calls++; return offline ? Promise.reject(new Error('offline')) : Promise.resolve(new Response('server down', { status: 503 })); });
+    const request = new Request('https://arbitrary.test/failure.json');
+    assert.equal((await worker.request(request)).status, 503); assert.equal(calls, 1);
+    offline = true;
+    assert.equal((await worker.request(request)).type, 'error'); assert.equal(calls, 2); assert.equal(worker.pendingData(), 0);
+});
+
+await test('拡張子なしdataはstatic lookup失敗後もdata fallbackを使う', async () => {
+    const storage = new MemoryCaches(); const request = new Request('https://arbitrary.test/api/resource');
+    await (await storage.open('quiz-web:%2Fquiz%2F:data:v1')).put(request, new Response('{"data":true}'));
+    const open = storage.open.bind(storage);
+    storage.open = name => name.includes(':static:') ? Promise.reject(new Error('shell unavailable')) : open(name);
+    const worker = await workerHarness('v1', storage, true, [], () => Promise.resolve(new Response('down', { status: 503 })));
+    assert.equal(await (await worker.request(request)).text(), '{"data":true}');
+});
