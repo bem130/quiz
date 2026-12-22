@@ -181,3 +181,46 @@ test('再読み込み後の通信中に利用者が操作した新しい位置�
         await expect(detail(page, backup)).not.toHaveAttribute('open', '');
     } finally { release(); }
 });
+
+for (const action of ['restore', 'scroll', 'input'] as const) test(`font swap後の位置補正は${action === 'restore' ? '初期scroll通知で失効せずclampを回復する' : `${action}操作を上書きしない`}`, async ({ page, context }) => {
+    await page.goto('./'); await ready(page);
+    await expand(page, settings); await page.getByRole('button', { name: 'UIスケール 140%', exact: true }).click();
+    await arrange(page);
+    const controls = page.locator('[data-ui-key=menu-controls]');
+    await page.getByLabel('新しいユーザー名', { exact: true }).blur();
+    await controls.evaluate(node => { node.scrollTop = node.scrollHeight - node.clientHeight - 10; });
+    await settled(page);
+    const before = await reloadDiagnostic(page);
+    const original = before.positions.find(node => node.key === 'menu-controls'); expect(original).toBeDefined();
+    let release = (): void => undefined; let requests = 0;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await context.route('**/KleeOne-Regular.woff2', async route => { requests += 1; await gate; await route.continue(); });
+    try {
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await expect.poll(() => requests).toBeGreaterThan(0);
+        await expect(detail(page, backup)).toHaveAttribute('open', '');
+        await expect(page.getByRole('button', { name: '草稿を編集', exact: true })).toBeEnabled();
+        expect(await page.evaluate(() => document.fonts.status)).toBe('loading');
+        // Include delayed initial scroll notifications with unchanged coordinates.
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        await controls.dispatchEvent('scroll');
+        const pending = await reloadDiagnostic(page);
+        if (action === 'scroll') {
+            await controls.evaluate(node => { node.scrollTop = 0; });
+            await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        } else if (action === 'input') await page.getByLabel('新しいユーザー名', { exact: true }).fill('新しい入力');
+        release(); await ready(page);
+        const after = await reloadDiagnostic(page);
+        await writeFile(test.info().outputPath('font-swap.json'), JSON.stringify({ action, before, pending, after }), 'utf8');
+        const restored = after.positions.find(node => node.key === 'menu-controls'); expect(restored).toBeDefined();
+        if (action === 'restore') {
+            expect(Math.abs((restored?.top ?? Infinity) - (original?.top ?? -Infinity))).toBeLessThanOrEqual(2);
+            expect(after.focus.tag).toBe('BODY');
+        } else if (action === 'scroll') expect(restored?.top).toBe(0);
+        else {
+            await expect(page.getByLabel('新しいユーザー名', { exact: true })).toHaveValue('新しい入力');
+            await expect(page.getByLabel('新しいユーザー名', { exact: true })).toBeFocused();
+            await expect(page.getByLabel('新しいユーザー名', { exact: true })).toBeInViewport();
+        }
+    } finally { release(); }
+});
