@@ -3,9 +3,9 @@ import type { Page, Route } from '@playwright/test';
 
 declare global { interface Window { zoomReleaseLock: boolean } }
 const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400"><defs><linearGradient id="g"><stop offset="0" stop-color="white"/><stop offset="1" stop-color="blue"/></linearGradient><path id="p" d="M10 10H790V390H10Z"/></defs><use href="#p" fill="url(#g)"/><text x="100" y="180" font-size="18">NH2 small text</text></svg>';
-async function open(page: Page, kind: 'svg' | 'smiles' | 'text' | 'file' | 'small' = 'svg'): Promise<void> {
-    const figure = kind === 'text' ? '文字だけ' : kind === 'smiles' ? { type: 'smiles', value: 'C1=CC=CC=C1O' } : kind === 'file' ? { type: 'svg', src: './zoom.svg', alt: 'file構造図' } : kind === 'small' ? { type: 'svg', value: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><text id="unused">not visible</text></defs><circle cx="12" cy="12" r="10"/></svg>', alt: '小さい円' } : { type: 'svg', value: svg, alt: '細かい構造図' };
-    const otherFigure = typeof figure === 'string' ? '別の文字' : kind === 'file' || kind === 'small' ? figure : kind === 'smiles' ? { type: 'smiles', value: 'C1=CC=CC=C1N' } : { ...figure, value: svg.replace('NH2 small text', 'OH small text') };
+async function open(page: Page, kind: 'svg' | 'smiles' | 'text' | 'file' | 'small' | 'sparse' = 'svg'): Promise<void> {
+    const figure = kind === 'text' ? '文字だけ' : kind === 'smiles' ? { type: 'smiles', value: 'C1=CC=CC=C1O' } : kind === 'file' ? { type: 'svg', src: './zoom.svg', alt: 'file構造図' } : kind === 'small' ? { type: 'svg', value: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><text id="unused">not visible</text></defs><circle cx="12" cy="12" r="10"/></svg>', alt: '小さい円' } : { type: 'svg', value: kind === 'sparse' ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400"><text x="100" y="200">余白のある図</text></svg>' : svg, alt: '細かい構造図' };
+    const otherFigure = typeof figure === 'string' ? '別の文字' : kind === 'file' || kind === 'small' || kind === 'sparse' ? figure : kind === 'smiles' ? { type: 'smiles', value: 'C1=CC=CC=C1N' } : { ...figure, value: svg.replace('NH2 small text', 'OH small text') };
     const body = JSON.stringify({ version: 3, title: '図の拡大', description: '独立操作', table: [{ id: 'a', term: 'A', figure }, { id: 'b', term: 'B', figure: otherFigure }],
         patterns: [{ id: 'p', tokens: [{ type: 'key', field: 'figure' }, { type: 'hide', id: 'h', value: [{ type: 'key', field: 'term' }], answer: { mode: 'choice_from_entities' } }] },
             { id: 'figures', tokens: ['図を選ぶ ', { type: 'hide', id: 'h', value: [{ type: 'key', field: 'figure' }], answer: { mode: 'choice_from_entities' } }] }] });
@@ -26,7 +26,66 @@ async function storeCount(page: Page, store: string): Promise<number> {
         open.onsuccess = () => { const db = open.result; const read = db.transaction(name).objectStore(name).count(); read.onsuccess = () => { db.close(); resolve(read.result); }; read.onerror = () => { db.close(); reject(new Error('履歴を読めない')); }; };
     }), store);
 }
+
+async function visibleCenter(page: Page): Promise<{ x: number; y: number }> {
+    return page.locator('.figure-zoom-frame').evaluate(frame => {
+        const svg = frame.querySelector('svg'); if (!svg) throw new Error('図がない');
+        const image = svg.getBoundingClientRect(); const viewport = frame.getBoundingClientRect();
+        // 実際に見える図との交差領域から独立に計算する。図の下の空き領域を含めない。
+        return { x: ((Math.max(image.left, viewport.left) + Math.min(image.right, viewport.right)) / 2 - image.left) / image.width,
+            y: ((Math.max(image.top, viewport.top) + Math.min(image.bottom, viewport.bottom)) / 2 - image.top) / image.height };
+    });
+}
+async function settled(page: Page): Promise<void> {
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
 test.use({ viewport: { width: 320, height: 568 }, hasTouch: true });
+
+test('図の見えている中心を倍率変更・スクロール後・回転後に保ち、Fitは位置を初期化する', async ({ page }, info) => {
+    await page.setViewportSize({ width: 390, height: 844 }); await open(page);
+    await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
+    await page.getByRole('button', { name: /問題文の図：細かい構造図を拡大/u }).click(); await settled(page);
+    const initial = await visibleCenter(page); expect(initial.x).toBeCloseTo(.5, 2); expect(initial.y).toBeCloseTo(.5, 2);
+    await page.getByRole('dialog').screenshot({ path: info.outputPath('fit.png') });
+    const range = page.getByLabel('図の拡大率', { exact: true }); await range.focus(); await range.press('End'); await settled(page);
+    let center = await visibleCenter(page); expect(center.x).toBeCloseTo(initial.x, 2); expect(center.y).toBeCloseTo(initial.y, 2);
+    await page.getByRole('dialog').screenshot({ path: info.outputPath('center-400.png') });
+    const frame = page.locator('.figure-zoom-frame');
+    await frame.evaluate(node => { node.scrollLeft = node.scrollWidth * .3; node.scrollTop = node.scrollHeight * .2; }); await settled(page);
+    const moved = await visibleCenter(page); expect(moved.x).toBeGreaterThan(.35);
+    await range.focus(); await range.press('ArrowLeft'); await settled(page); center = await visibleCenter(page);
+    expect(center.x).toBeCloseTo(moved.x, 2); expect(center.y).toBeCloseTo(moved.y, 2);
+    await page.setViewportSize({ width: 844, height: 390 }); await settled(page); await settled(page);
+    // 図よりviewportが広い軸や端では中心保持に物理的な限界がある。
+    const allowed = await frame.evaluate((node, desired) => { const image = node.querySelector('svg')?.getBoundingClientRect(); if (!image) throw new Error('図がない'); const halfX = Math.min(1, node.clientWidth / image.width) / 2; const halfY = Math.min(1, node.clientHeight / image.height) / 2; return { x: Math.max(halfX, Math.min(1 - halfX, desired.x)), y: Math.max(halfY, Math.min(1 - halfY, desired.y)) }; }, center);
+    const rotated = await visibleCenter(page); expect(rotated.x).toBeCloseTo(allowed.x, 2); expect(rotated.y).toBeCloseTo(allowed.y, 2);
+    await page.setViewportSize({ width: 390, height: 844 }); await settled(page); await settled(page);
+    expect((await visibleCenter(page)).x).toBeCloseTo(rotated.x, 2);
+    await page.getByRole('button', { name: '画面に合わせる', exact: true }).click(); await settled(page);
+    await expect(range).toHaveValue('100'); expect(await frame.evaluate(node => [node.scrollLeft, node.scrollTop])).toEqual([0, 0]);
+    expect((await visibleCenter(page)).x).toBeCloseTo(.5, 2); expect((await visibleCenter(page)).y).toBeCloseTo(.5, 2);
+    await range.press('End'); await settled(page); expect((await visibleCenter(page)).x).toBeCloseTo(.5, 2);
+    await frame.evaluate(node => { node.scrollLeft = node.scrollWidth; node.scrollTop = node.scrollHeight; }); await settled(page);
+    const edge = await frame.evaluate(node => ({ x: node.scrollLeft, maxX: node.scrollWidth - node.clientWidth, y: node.scrollTop, maxY: node.scrollHeight - node.clientHeight }));
+    expect(edge.x).toBeCloseTo(edge.maxX, 0); expect(edge.y).toBeCloseTo(edge.maxY, 0); expect(await attempts(page)).toBe(0);
+});
+
+test('余白を切り取らず、rangeのドラッグと実scrollの後も中心を保持する', async ({ page }) => {
+    await open(page, 'sparse'); await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
+    await page.getByRole('button', { name: /問題文の図：細かい構造図を拡大/u }).click(); await settled(page);
+    const range = page.getByLabel('図の拡大率', { exact: true }); const box = await range.boundingBox(); if (!box) throw new Error('rangeがない');
+    await page.mouse.move(box.x + box.width * .1, box.y + box.height / 2); await page.mouse.down();
+    await page.mouse.move(box.x + box.width * .8, box.y + box.height / 2, { steps: 8 }); await page.mouse.up(); await settled(page);
+    expect(Number(await range.inputValue())).toBeGreaterThan(100); expect((await visibleCenter(page)).x).toBeCloseTo(.5, 2);
+    await range.focus(); await range.press('End'); await settled(page);
+    const copy = page.locator('.figure-zoom-dialog svg'); await expect(copy).toHaveAttribute('viewBox', '0 0 800 400'); await expect(copy.locator('text')).toHaveText('余白のある図');
+    const frame = page.locator('.figure-zoom-frame'); const beforeScroll = await frame.evaluate(node => node.scrollLeft); await frame.hover(); await page.mouse.wheel(-100, 100);
+    await expect.poll(() => frame.evaluate(node => node.scrollLeft)).toBeLessThan(beforeScroll);
+    // scrollイベントとnative wheelの完了を、連続する2frameの同じ位置で待つ。
+    await expect.poll(async () => { const a = await visibleCenter(page); await settled(page); const b = await visibleCenter(page); return Math.abs(a.x - b.x) + Math.abs(a.y - b.y); }).toBe(0);
+    const moved = await visibleCenter(page); await range.focus(); await range.press('ArrowLeft'); await settled(page);
+    expect((await visibleCenter(page)).x).toBeCloseTo(moved.x, 2); expect(await attempts(page)).toBe(0);
+});
 
 test('問題文の図を拡大しても回答せず、倍率・回転・Escape・focusを保持する', async ({ page }) => {
     await open(page);

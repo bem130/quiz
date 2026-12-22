@@ -53,23 +53,42 @@ export function createFigureZoom(): Readonly<{
         const value = document.createElement('output'); value.textContent = '100%'; labelNode.append(range, value);
         toolbar.append(less, more, fit, labelNode);
         const frame = document.createElement('div'); frame.className = 'figure-zoom-frame'; frame.tabIndex = 0; frame.setAttribute('aria-label', '拡大した図のスクロール領域');
+        // 図の中心を自前で保持し、ブラウザーのscroll anchoringと競合させない。
+        frame.style.overflowAnchor = 'none';
         const canvas = document.createElement('div'); canvas.className = 'figure-zoom-canvas diagram'; canvas.append(copy); frame.append(canvas);
         const help = document.createElement('p'); help.className = 'figure-zoom-help'; help.textContent = '倍率を上げると図をスクロールできる。この画面の操作では解答しない。';
         dialog.append(header, toolbar, help, frame);
         const width = svg.viewBox.baseVal.width; const height = svg.viewBox.baseVal.height;
         let scale = 100;
-        const update = (): void => {
+        let center = { x: .5, y: .5 };
+        let geometry = { width: 0, height: 0, viewportWidth: 0, viewportHeight: 0 };
+        const rememberCenter = (): void => {
+            if (geometry.width <= 0 || geometry.height <= 0) return;
+            // 画面回転によるlayout/clamp後のscroll通知で、変更前の中心を失わない。
+            if (frame.clientWidth !== geometry.viewportWidth || frame.clientHeight !== geometry.viewportHeight) return;
+            center = {
+                x: (frame.scrollLeft + Math.min(geometry.width, geometry.viewportWidth) / 2) / geometry.width,
+                y: (frame.scrollTop + Math.min(geometry.height, geometry.viewportHeight) / 2) / geometry.height
+            };
+        };
+        const update = (reset = false): void => {
             const fitWidth = Math.min(width, frame.clientWidth, frame.clientHeight * width / height);
             const displayWidth = Math.max(1, fitWidth * scale / 100); const displayHeight = displayWidth * height / width;
             copy.style.width = `${displayWidth}px`; copy.style.height = `${displayHeight}px`; copy.style.maxWidth = 'none'; copy.style.maxHeight = 'none';
             canvas.style.width = `${displayWidth}px`; canvas.style.height = `${displayHeight}px`;
+            // CSSOMのscroll範囲へ明示的にclampする。余白も図の一部として扱う。
+            frame.scrollLeft = reset ? 0 : Math.max(0, Math.min(frame.scrollWidth - frame.clientWidth, center.x * displayWidth - Math.min(displayWidth, frame.clientWidth) / 2));
+            frame.scrollTop = reset ? 0 : Math.max(0, Math.min(frame.scrollHeight - frame.clientHeight, center.y * displayHeight - Math.min(displayHeight, frame.clientHeight) / 2));
+            geometry = { width: displayWidth, height: displayHeight, viewportWidth: frame.clientWidth, viewportHeight: frame.clientHeight };
+            rememberCenter();
             range.value = String(scale); range.setAttribute('aria-valuetext', `${scale}%`); value.value = `${scale}%`; less.disabled = scale === 100; more.disabled = scale === 400;
         };
-        const change = (next: number): void => { scale = Math.max(100, Math.min(400, next)); update(); };
+        const change = (next: number): void => { rememberCenter(); scale = Math.max(100, Math.min(400, next)); update(); };
+        frame.addEventListener('scroll', rememberCenter, { passive: true });
         range.addEventListener('input', () => change(Number(range.value)));
         less.addEventListener('click', () => change(scale - 25)); more.addEventListener('click', () => change(scale + 25));
-        fit.addEventListener('click', () => { change(100); frame.scrollTop = 0; frame.scrollLeft = 0; });
-        const observer = new ResizeObserver(update); observer.observe(frame);
+        fit.addEventListener('click', () => { scale = 100; center = { x: .5, y: .5 }; update(true); });
+        const observer = new ResizeObserver(() => update()); observer.observe(frame);
         const dismiss = (restore: boolean): void => {
             if (active?.dialog !== dialog) return;
             active = null; observer.disconnect(); if (dialog.open) dialog.close(); dialog.remove();
