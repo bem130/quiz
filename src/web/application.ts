@@ -571,7 +571,8 @@ export class QuizApplication {
         const ids = new Set<string>(this.state.selected);
         for (const input of this.view.querySelectorAll('input[data-pattern-id]')) if (input instanceof HTMLInputElement) input.checked = ids.has(input.dataset['patternId'] ?? '');
         const capacity = this.state.selected.reduce((sum, id) => sum + (this.menuPatternCounts.get(id) ?? 0), 0);
-        for (const label of this.view.querySelectorAll('[data-menu-capacity]')) label.textContent = `選択範囲: ${capacity}問`;
+        const label = this.view.querySelector('[data-menu-capacity]'); if (label) label.textContent = `選択範囲: ${capacity}問`;
+        const summary = this.view.querySelector('[data-menu-selected-count]'); if (summary) summary.textContent = `対象 ${capacity}問`;
         for (const button of this.view.querySelectorAll('[data-menu-selection-action]')) if (button instanceof HTMLButtonElement) button.disabled = this.busy || capacity === 0;
     }
 
@@ -851,7 +852,7 @@ export class QuizApplication {
         const summary = element('summary', 'お気に入り / 更新 / 学習 / ミス'); summary.dataset['uiKey'] = 'menu-widget-toggle';
         disclosure.append(summary, widgets);
         const quick = element('nav', '', 'menu-quick-actions'); quick.dataset['uiKey'] = 'menu-quick-actions'; quick.setAttribute('aria-label', '出題設定への移動');
-        const selectedCount = element('p', `選択範囲: ${capacity}問`); selectedCount.dataset['menuCapacity'] = '';
+        const selectedCount = element('p', `対象 ${capacity}問`); selectedCount.dataset['menuSelectedCount'] = '';
         quick.append(selectedCount, this.button('出題設定へ', () => { controls.scrollIntoView({ block: 'start', inline: 'nearest' }); controls.focus({ preventScroll: true }); }));
         layout.append(scope, controls); this.view.append(disclosure, quick, layout);
     }

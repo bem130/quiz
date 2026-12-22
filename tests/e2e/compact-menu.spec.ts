@@ -22,8 +22,9 @@ for (const config of [{ width: 320, height: 568, scale: 170 }, { width: 390, hei
         await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
         await expect(disclosure(page)).not.toHaveAttribute('open'); await expect(disclosure(page).locator('summary')).toHaveText(summary);
         expect(await disclosure(page).evaluate(node => node.getBoundingClientRect().height)).toBeLessThanOrEqual(45);
-        const quick = page.locator('.menu-quick-actions'); await expect(quick).toContainText('120問');
-        await page.getByRole('checkbox').last().uncheck(); await expect(quick).toContainText('118問');
+        const quick = page.locator('.menu-quick-actions'); await expect(quick).toContainText('対象 120問');
+        await page.getByRole('checkbox').last().uncheck(); await expect(quick).toContainText('対象 118問');
+        await expect(page.getByText('選択範囲: 118問', { exact: true })).toBeVisible();
         await page.getByRole('button', { name: '出題設定へ', exact: true }).tap();
         await expect(page.locator('[data-ui-key=menu-controls]')).toBeFocused(); await expect(page.locator('.question-text')).toHaveCount(0);
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toHaveCount(1);
