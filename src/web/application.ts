@@ -17,6 +17,7 @@ import type { QuizStorage } from './storage/database.ts';
 import { renderTokens, richText } from './content.ts';
 import { createFigureZoom } from './figure-zoom.ts';
 import { fetchText, resolveHttpUrl } from './network.ts';
+import { orderedPrefetch } from './ordered-prefetch.ts';
 import type { EditorController } from './editor.ts';
 import { importDraft } from './draft-import.ts';
 import { addRubyItem, editorFilesFromEntry, editorFilesFromSetting, folderKeys, sourceControls } from './source-tools.ts';
@@ -34,6 +35,7 @@ import { buildCompactResult, formatCompactResult } from '../core/compact-result.
 import type { CompactSourceInput } from '../core/compact-result.ts';
 import { createResultProvenanceResolver } from './result-provenance.ts';
 import { installPrecacheDiagnostics } from './precache-diagnostics.ts';
+import { appendResultList } from './result-list.ts';
 import { createScaleControl, SCALE_PRESETS, validScale } from './ui-scale.ts';
 
 type LoadedPackage = Readonly<{ record: PackageRecord; quiz: QuizFile; prepared: PreparedQuiz }>;
@@ -123,6 +125,7 @@ export class QuizApplication {
     private menuPatternCounts = new Map<string, number>();
     private readonly resultProvenance = createResultProvenanceResolver();
     private resultLookup: Option<AbortController> = none;
+    private resultListCleanup: (() => void) | null = null;
 
     constructor(host: HTMLElement) {
         this.host = host;
@@ -440,28 +443,34 @@ export class QuizApplication {
             const revisions = new Map(this.state.data.packages.map(item => [item.record.id, item.record.revision]));
             const accepted = new Map<string, Revision>();
             const errors: string[] = [];
-            for (const path of entry.value.files) {
+            type Download = Readonly<{ kind: 'skip' }> | Readonly<{ kind: 'invalid'; path: string }> |
+                Readonly<{ kind: 'file'; path: string; resolved: string; text: Awaited<ReturnType<typeof fetchText>> }>;
+            await orderedPrefetch(entry.value.files, async (path): Promise<Download> => {
                 const resolved = resolveHttpUrl(path, fetched.value.url);
-                if (!resolved.ok) { errors.push(path); continue; }
-                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(resolved.value)) continue;
+                if (!resolved.ok) return { kind: 'invalid', path };
+                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(resolved.value)) return { kind: 'skip' };
                 const text = await fetchText(resolved.value);
-                if (generation !== this.loadingGeneration) return none;
-                if (!text.ok) { errors.push(path); continue; }
-                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(text.value.url)) continue;
+                return { kind: 'file', path, resolved: resolved.value, text };
+            }, async (download) => {
+                if (download.kind === 'skip') return;
+                if (download.kind === 'invalid') { errors.push(download.path); return; }
+                const { text, path, resolved } = download;
+                if (!text.ok) { errors.push(path); return; }
+                if (this.state.kind === 'ready' && this.state.data.dismissed.includes(text.value.url)) return;
                 const identity = packageIdentity({ kind: 'remote', url: text.value.url });
-                if (!identity.ok) { errors.push(path); continue; }
+                if (!identity.ok) { errors.push(path); return; }
                 const existing = revisions.get(identity.value);
                 const saved = await db.value.replacePackage({ id: identity.value, source: text.value.url, json: text.value.text, updatedAt: Date.now() }, existing === undefined ? none : some(existing));
-                if (generation !== this.loadingGeneration) return none;
-                if (!saved.ok) { errors.push(path); continue; }
+                if (generation !== this.loadingGeneration) return;
+                if (!saved.ok) { errors.push(path); return; }
                 revisions.set(identity.value, saved.value.revision);
                 accepted.set(identity.value, saved.value.revision);
                 // 失敗したファイルは以前の有効版と対応する編集先を保持する。
-                if (text.value.url !== resolved.value) editorFiles.delete(resolved.value);
-                const localPath = mappedPaths.get(resolved.value);
+                if (text.value.url !== resolved) editorFiles.delete(resolved);
+                const localPath = mappedPaths.get(resolved);
                 if (localPath === undefined) editorFiles.delete(text.value.url);
                 else editorFiles.set(text.value.url, { source: text.value.url, localPath });
-            }
+            }, () => generation === this.loadingGeneration);
             if (generation !== this.loadingGeneration) return none;
             if (editorFiles.size !== this.state.data.editorFiles.length ||
                 this.state.data.editorFiles.some(item => editorFiles.get(item.source)?.localPath !== item.localPath)) {
@@ -577,6 +586,7 @@ export class QuizApplication {
 
     private render(): void {
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.busy || this.replacingPreferences || this.discardMenuUi) this.menuActivation.reset();
+        this.resultListCleanup?.(); this.resultListCleanup = null;
         if (this.state.kind !== 'ready') this.figureZoom.reset();
         if (this.resultLookup.kind === 'some') this.resultLookup.value.abort();
         this.resultLookup = none;
@@ -1353,8 +1363,7 @@ export class QuizApplication {
         panel.append(this.button('同じ設定で再挑戦', () => this.begin()), this.button('間違えた問題を再挑戦', () => this.begin(some(retryCandidates(session))), retryCandidates(session).length === 0));
         this.resultCopy(session, panel);
         panel.append(this.button('メニューへ', async () => { if (this.state.kind === 'ready') this.state = { ...this.state, screen: { kind: 'menu' } }; await this.refreshData(); }));
-        const list = element('ol');
-        for (const entry of session.history) {
+        this.resultListCleanup = appendResultList(panel, session.history, entry => {
             const item = element('li', '', 'result-item');
             const outcome = element('p', resultLabel(entry.attempt.result, entry.selection), 'result-outcome'); item.append(outcome);
             const loadedForContext = this.state.kind === 'ready' ? this.state.data.packages.find((loaded) => loaded.record.id === entry.question.packageId) : undefined;
@@ -1380,9 +1389,8 @@ export class QuizApplication {
                 if (nearest) { item.append(element('p', '近いと思った選択肢（正誤判定なし）:')); const root = renderTokens(nearest.tokens, nearest.row, { ...context, answer: none }); item.append(root); regions.push({ root, source: this.sourceInfo(entry.question, nearest.row) }); }
             }
             item.append(this.textTools(regions, session.record.id));
-            list.append(item);
-        }
-        panel.append(list);
+            return item;
+        });
         const buffer = element('details'); buffer.append(element('summary', '収集したRuby Buffer'));
         const json = element('textarea'); json.readOnly = true; json.rows = 6; json.setAttribute('aria-label', 'Ruby Buffer JSON');
         json.dataset['rubyBuffer'] = 'true';
