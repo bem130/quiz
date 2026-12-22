@@ -21,6 +21,10 @@ async function start(page: Page): Promise<void> {
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
     await expect(page.locator('.question-text')).toBeVisible();
 }
+async function openDetails(page: Page, text: string): Promise<void> {
+    const summary = page.locator('summary').filter({ hasText: text });
+    if (await summary.locator('..').getAttribute('open') === null) await summary.click();
+}
 const errors = new WeakMap<Page, string[]>();
 test.beforeEach(async ({ page }) => {
     const messages: string[] = []; errors.set(page, messages); page.on('pageerror', (error) => messages.push(error.message));
@@ -36,14 +40,14 @@ test.afterEach(({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
 
 test('clipboard拒否でも貼付けで新規草稿を作り、同名の内容を上書きしない', async ({ page }) => {
     await open(page);
-    await page.locator('summary').filter({ hasText: 'JSONを新規草稿へ取り込む' }).click();
+    await openDetails(page, 'JSONを新規草稿へ取り込む');
     await page.getByRole('button', { name: 'クリップボードを読み込む', exact: true }).click();
     await expect(page.getByLabel('取り込むv3問題JSON')).toBeFocused();
     await page.getByLabel('取込先の新規草稿パス').fill('imports/copied.json');
     await page.getByLabel('取り込むv3問題JSON').fill(quiz('手動取込'));
     await page.getByRole('button', { name: '新規草稿として保存', exact: true }).click();
     await expect(page.getByRole('status').filter({ hasText: 'imports/copied.json を新規草稿として保存した。' })).toBeVisible();
-    await page.locator('summary').filter({ hasText: 'JSONを新規草稿へ取り込む' }).click();
+    await openDetails(page, 'JSONを新規草稿へ取り込む');
     await page.getByLabel('取込先の新規草稿パス').fill('imports/copied.json');
     await page.getByLabel('取り込むv3問題JSON').fill(quiz('上書き禁止'));
     await page.getByRole('button', { name: '新規草稿として保存', exact: true }).click();
@@ -60,7 +64,7 @@ test('遅いclipboard読取が貼付欄の新しい編集を上書きしない',
             readText: (): Promise<string> => new Promise((resolve) => { window.toolsTest.releaseRead = () => resolve('遅いclipboardの内容'); })
         } });
     });
-    await page.locator('summary').filter({ hasText: 'JSONを新規草稿へ取り込む' }).click();
+    await openDetails(page, 'JSONを新規草稿へ取り込む');
     await page.getByRole('button', { name: 'クリップボードを読み込む', exact: true }).click();
     await page.getByLabel('取り込むv3問題JSON').fill('利用者の新しい入力');
     await page.evaluate(() => { const release = window.toolsTest.releaseRead; if (release === undefined) throw new Error('読取待ちではない'); release(); });
@@ -72,7 +76,7 @@ test('rubyを右クリックとキーボード操作で収集し、結果へ出�
     await open(page); await start(page);
     await page.locator('.question-text ruby').first().click({ button: 'right' });
     await expect(page.getByRole('status').filter({ hasText: 'Ruby Buffer: 1件' })).toBeVisible();
-    await page.locator('summary').filter({ hasText: '読みの収集・出典' }).click();
+    await openDetails(page, '読みの収集・出典');
     await page.getByRole('button', { name: /を収集$/u }).first().focus(); await page.keyboard.press('Enter');
     await expect(page.getByRole('status').filter({ hasText: 'Ruby Buffer: 1件' })).toBeVisible();
     await page.getByRole('button', { name: '中断して結果を見る', exact: true }).click();
@@ -94,7 +98,7 @@ test('rubyを右クリックとキーボード操作で収集し、結果へ出�
 
 test('source情報は明示的にコピーし、検証したlocal filemapだけを任意リンクにする', async ({ page }) => {
     await open(page); await start(page);
-    await page.locator('summary').filter({ hasText: '読みの収集・出典' }).click();
+    await openDetails(page, '読みの収集・出典');
     await page.getByRole('button', { name: '出典をコピー', exact: true }).first().click();
     const copied: unknown = await page.evaluate((): unknown => JSON.parse(window.toolsTest.copied));
     expect(copied).toMatchObject({ source: expect.stringMatching(/\/tools-data\/(?:one|two)\/\w\.json$/u), jsonPath: expect.stringMatching(/^\$\.table\[\d\]$/u) });
@@ -105,7 +109,7 @@ test('source情報は明示的にコピーし、検証したlocal filemapだけ�
 
 test('folder共有は同梱QRを描画しclean環境で同じ範囲を復元する', async ({ page, browser }) => {
     await open(page);
-    await page.locator('summary').filter({ hasText: 'フォルダから範囲を選択' }).click();
+    await openDetails(page, 'フォルダから範囲を選択');
     const folder = page.locator('details > p').filter({ hasText: '/tools-data/one/' });
     await folder.getByRole('button', { name: 'このフォルダを選択', exact: true }).click();
     await expect(page.getByText('選択範囲: 2問', { exact: true })).toBeVisible();
@@ -121,12 +125,12 @@ test('folder共有は同梱QRを描画しclean環境で同じ範囲を復元す�
 
 test('appのcacheだけを削除し、再起動後もユーザーと別scopeのcacheを保持する', async ({ page }) => {
     await open(page);
-    await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
+    await openDetails(page, 'ユーザー・表示・問題一覧');
     await page.getByLabel('新しいユーザー名', { exact: true }).fill('保持する利用者');
     await page.getByRole('button', { name: 'ユーザーを追加', exact: true }).click();
     await expect(page.getByRole('option', { name: '保持する利用者', exact: true })).toHaveCount(1);
     const userId = await page.getByLabel('ユーザー', { exact: true }).inputValue();
-    await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
+    await openDetails(page, 'ユーザー・表示・問題一覧');
     await page.evaluate(async () => {
         const own = await caches.open('quiz-web:%2Fquiz%2F:tools-test'); await own.put('/own', new Response('own'));
         const foreign = await caches.open('quiz-web:%2Fother%2F:tools-test'); await foreign.put('/foreign', new Response('foreign'));

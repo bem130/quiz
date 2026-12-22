@@ -10,6 +10,8 @@ import type {
 const MAX_DEPTH = 64;
 /** 各row×patternのhideを完全列挙できる範囲。超過を切り捨てて出題しない。 */
 export const MAX_ANSWER_VARIANTS = 1024;
+export const MAX_EXPANDED_TOKEN_VISITS = 65_536;
+export const MAX_EXPANDED_TEXT_UNITS = 1_000_000;
 
 class SchemaFailure extends Error {
     readonly issue: DomainError;
@@ -38,6 +40,7 @@ function array(value: unknown, path: string): readonly unknown[] {
 function text(value: unknown, path: string, nonempty = true): string {
     if (typeof value !== 'string') fail('expected-string', path, 'string required');
     if (nonempty && !value.trim()) fail('invalid-value', path, 'nonempty string required');
+    if (value.length > MAX_EXPANDED_TEXT_UNITS) fail('invalid-value', path, `text exceeds ${MAX_EXPANDED_TEXT_UNITS} UTF-16 source text units`);
     return value;
 }
 function optionalText(value: unknown, path: string, fallback: string): string {
@@ -223,8 +226,22 @@ function isTokenArray(value: RowValue): value is readonly Token[] { return isArr
 function isTokenMatrix(value: RowValue): value is readonly (readonly Token[])[] { return isArray(value) && value.every(isArray); }
 
 /** 全参照を辿り、欠損・型違い・行内keyの循環を読み込み時に排除する。 */
-function references(tokens: readonly Token[], currentRow: Row, path: string, active: readonly string[], level: number): void {
+type EvaluationMemo = Readonly<{
+    references: Map<readonly Token[], Set<number>>;
+    counts: Map<readonly Token[], Map<number, number>>;
+    singletons: Map<Token, readonly Token[]>;
+}>;
+function evaluationMemo(): EvaluationMemo {
+    return { references: new Map(), counts: new Map(), singletons: new Map() };
+}
+function singleton(value: Token, memo: EvaluationMemo): readonly Token[] {
+    let tokens = memo.singletons.get(value);
+    if (tokens === undefined) { tokens = [value]; memo.singletons.set(value, tokens); }
+    return tokens;
+}
+function references(tokens: readonly Token[], currentRow: Row, path: string, active: readonly string[], level: number, memo: EvaluationMemo, cache = false): void {
     depth(level, path);
+    if (cache && memo.references.get(tokens)?.has(level)) return;
     function field(name: string): RowValue {
         const found = getRowValue(currentRow, name);
         if (found.kind === 'none') fail('invalid-reference', path, name);
@@ -238,28 +255,29 @@ function references(tokens: readonly Token[], currentRow: Row, path: string, act
                 const value = field(item.field);
                 if (isArray(value)) {
                     if (!isTokenArray(value)) fail('invalid-reference', path, `key cannot reference matrix: ${item.field}`);
-                    references(value, currentRow, path, [...active, item.field], level + 1);
-                } else if (isToken(value)) references([value], currentRow, path, [...active, item.field], level + 1);
+                    references(value, currentRow, path, [...active, item.field], level + 1, memo, true);
+                } else if (typeof value === 'string') depth(level + 1, path);
+                else if (isToken(value)) references(singleton(value, memo), currentRow, path, [...active, item.field], level + 1, memo, true);
                 break;
             }
             case 'listkey': {
                 const value = field(item.field);
                 if (!isTokenMatrix(value)) fail('invalid-reference', path, `listkey requires token matrix: ${item.field}`);
-                for (const entry of value) references(entry, currentRow, path, [...active, item.field], level + 1);
-                references(item.separatorTokens, currentRow, path, active, level + 1);
+                for (const entry of value) references(entry, currentRow, path, [...active, item.field], level + 1, memo, true);
+                references(item.separatorTokens, currentRow, path, active, level + 1, memo, cache);
                 break;
             }
             case 'ruby':
-                references(item.base, currentRow, path, active, level + 1);
-                references(item.ruby, currentRow, path, active, level + 1);
+                references(item.base, currentRow, path, active, level + 1, memo, cache);
+                references(item.ruby, currentRow, path, active, level + 1, memo, cache);
                 break;
             case 'hide':
-                references(item.value, currentRow, path, active, level + 1);
+                references(item.value, currentRow, path, active, level + 1, memo, cache);
                 if (item.answer.mode === 'choice_from_field') {
                     const choices = field(item.answer.field);
                     if (!isTokenMatrix(choices)) fail('invalid-reference', path, `choice_from_field requires token matrix: ${item.answer.field}`);
                     if (choices.length < 2 || choices.length > 4) fail('invalid-value', path, 'choice_from_field requires 2 to 4 choices');
-                    for (const entry of choices) references(entry, currentRow, path, [...active, item.answer.field], level + 1);
+                    for (const entry of choices) references(entry, currentRow, path, [...active, item.answer.field], level + 1, memo, true);
                 } else if (item.answer.groupField.kind === 'some') {
                     const group = getRowValue(currentRow, item.answer.groupField.value);
                     if (group.kind === 'some' && typeof group.value !== 'string' && typeof group.value !== 'number' && typeof group.value !== 'boolean') {
@@ -273,9 +291,17 @@ function references(tokens: readonly Token[], currentRow: Row, path: string, act
             case 'br': case 'hr': break;
         }
     }
+    // Reuse only completed successful traversals, at the same absolute depth.
+    // A reachable cycle cannot yield a successfully completed traversal.
+    if (!cache) return;
+    let checked = memo.references.get(tokens);
+    if (checked === undefined) { checked = new Set(); memo.references.set(tokens, checked); }
+    checked.add(level);
 }
-function answerVariantCount(tokens: readonly Token[], currentRow: Row, path: string, level: number): number {
+function answerVariantCount(tokens: readonly Token[], currentRow: Row, path: string, level: number, memo: EvaluationMemo): number {
     depth(level, path);
+    const cached = memo.counts.get(tokens)?.get(level);
+    if (cached !== undefined) return cached;
     let product = 1;
     for (const item of tokens) {
         let count = 1;
@@ -284,18 +310,121 @@ function answerVariantCount(tokens: readonly Token[], currentRow: Row, path: str
             if (value.kind === 'none' || !isTokenMatrix(value.value)) fail('invalid-reference', path, item.field);
             count = 0;
             for (const entry of value.value) {
-                count += answerVariantCount(entry, currentRow, path, level + 1);
+                count += answerVariantCount(entry, currentRow, path, level + 1, memo);
                 if (count > MAX_ANSWER_VARIANTS) fail('too-many-variants', path, String(MAX_ANSWER_VARIANTS));
             }
         } else if (typeof item !== 'string' && item.type === 'key') {
             const value = getRowValue(currentRow, item.field);
-            if (value.kind === 'some' && isTokenArray(value.value)) count = answerVariantCount(value.value, currentRow, path, level + 1);
-            else if (value.kind === 'some' && typeof value.value !== 'string' && isToken(value.value)) count = answerVariantCount([value.value], currentRow, path, level + 1);
+            if (value.kind === 'some' && isTokenArray(value.value)) count = answerVariantCount(value.value, currentRow, path, level + 1, memo);
+            else if (value.kind === 'some' && typeof value.value !== 'string' && isToken(value.value)) count = answerVariantCount(singleton(value.value, memo), currentRow, path, level + 1, memo);
         }
         product *= count;
         if (product > MAX_ANSWER_VARIANTS) fail('too-many-variants', path, String(MAX_ANSWER_VARIANTS));
     }
+    let counts = memo.counts.get(tokens);
+    if (counts === undefined) { counts = new Map(); memo.counts.set(tokens, counts); }
+    counts.set(level, product);
     return product;
+}
+type ExpansionCost = Readonly<{ visits: number; units: number }>;
+/** Count expanded occurrences, not distinct DAG nodes. Never build the expanded value. */
+function expansionBudget(initialRow: Row, memo: EvaluationMemo): Readonly<{
+    reset: (row: Row) => void;
+    render: (tokens: readonly Token[], path: string) => void;
+    answers: (tokens: readonly Token[], path: string) => void;
+}> {
+    let currentRow = initialRow;
+    const values = new Map<string, ExpansionCost>();
+    const answerLists = new Map<readonly Token[], ExpansionCost & Readonly<{ variants: number }>>();
+    let rootPath = '$';
+    const checked = (visits: number, units: number): ExpansionCost => {
+        if (visits > MAX_EXPANDED_TOKEN_VISITS || units > MAX_EXPANDED_TEXT_UNITS) {
+            fail('invalid-value', rootPath, `expanded resource budget exceeded: ${MAX_EXPANDED_TOKEN_VISITS} token visits / ${MAX_EXPANDED_TEXT_UNITS} UTF-16 source text units per root`);
+        }
+        return { visits, units };
+    };
+    const add = (a: ExpansionCost, b: ExpansionCost): ExpansionCost => checked(a.visits + b.visits, a.units + b.units);
+    function field(name: string): ExpansionCost {
+        const found = getRowValue(currentRow, name);
+        if (found.kind === 'none') fail('invalid-reference', rootPath, name);
+        const value = found.value;
+        if (typeof value === 'string') return checked(1, value.length);
+        if (typeof value === 'number' || typeof value === 'boolean') return checked(1, String(value).length);
+        const cached = values.get(name); if (cached !== undefined) return cached;
+        let result: ExpansionCost;
+        if (isTokenMatrix(value)) result = value.reduce((total, list) => add(total, renderCost(list)), checked(0, 0));
+        else result = renderCost(isTokenArray(value) ? value : singleton(value, memo));
+        values.set(name, result); return result;
+    }
+    function tokenCost(item: Token): ExpansionCost {
+        if (typeof item === 'string') return checked(1, item.length);
+        let result: ExpansionCost = { visits: 1, units: 0 };
+        switch (item.type) {
+            case 'key': return add(result, field(item.field));
+            case 'listkey': {
+                result = add(result, field(item.field));
+                const found = getRowValue(currentRow, item.field);
+                const length = found.kind === 'some' && isTokenMatrix(found.value) ? found.value.length : 0;
+                if (length < 2) return result;
+                const separator = renderCost(item.separatorTokens);
+                return add(result, checked(separator.visits * Math.max(0, length - 1), separator.units * Math.max(0, length - 1)));
+            }
+            case 'ruby': return add(add(result, renderCost(item.base)), renderCost(item.ruby));
+            case 'hide': return add(result, renderCost(item.value));
+            case 'katex': case 'smiles': case 'svg': {
+                const source = item.source;
+                if (source.kind === 'field') result = add(result, field(source.field));
+                else result = add(result, checked(0, source.kind === 'file' ? source.src.length : source.value.length));
+                return item.type === 'svg' ? add(result, checked(0, item.alt.length)) : result;
+            }
+            case 'br': case 'hr': return result;
+        }
+    }
+    function renderCost(tokens: readonly Token[]): ExpansionCost {
+        let visits = 0; let units = 0;
+        for (const item of tokens) {
+            const cost = tokenCost(item); visits += cost.visits; units += cost.units;
+            if (visits > MAX_EXPANDED_TOKEN_VISITS || units > MAX_EXPANDED_TEXT_UNITS) checked(visits, units);
+        }
+        return checked(visits, units);
+    }
+    function answerPart(item: Token): ExpansionCost & Readonly<{ variants: number }> {
+        if (typeof item !== 'string' && (item.type === 'key' || item.type === 'listkey')) {
+            const found = getRowValue(currentRow, item.field);
+            if (found.kind === 'some') {
+                const value = found.value;
+                if (item.type === 'listkey' && isTokenMatrix(value)) {
+                    let variants = 0; let visits = 0; let units = 0;
+                    for (const entry of value) {
+                        const next = answerCost(entry);
+                        variants += next.variants; visits += next.visits; units += next.units;
+                        if (visits > MAX_EXPANDED_TOKEN_VISITS || units > MAX_EXPANDED_TEXT_UNITS) checked(visits, units);
+                    }
+                    return { variants, ...checked(visits, units) };
+                }
+                if (item.type === 'key' && typeof value === 'string') return { variants: 1, ...checked(1, value.length) };
+                if (item.type === 'key' && isTokenArray(value)) return answerCost(value);
+                if (item.type === 'key' && typeof value !== 'number' && typeof value !== 'boolean' && !isArray(value)) return answerCost(singleton(value, memo));
+            }
+        }
+        return { variants: 1, ...tokenCost(item) };
+    }
+    function answerCost(tokens: readonly Token[]): ExpansionCost & Readonly<{ variants: number }> {
+        const cached = answerLists.get(tokens); if (cached !== undefined) return cached;
+        let variants = 1; let visits = 0; let units = 0;
+        for (const item of tokens) {
+            const part = answerPart(item);
+            const next = checked(visits * part.variants + part.visits * variants, units * part.variants + part.units * variants);
+            visits = next.visits; units = next.units; variants *= part.variants;
+        }
+        const result = { variants, visits, units };
+        answerLists.set(tokens, result); return result;
+    }
+    return {
+        reset: row => { currentRow = row; values.clear(); answerLists.clear(); },
+        render: (tokens, path) => { rootPath = path; renderCost(tokens); },
+        answers: (tokens, path) => { rootPath = path; answerCost(tokens); }
+    };
 }
 function boundary<T>(operation: () => T): Result<T, DomainError> {
     try { return ok(operation()); }
@@ -346,13 +475,30 @@ export function parseQuiz(value: unknown): Result<QuizFile, DomainError> {
         if (!table.length || !patterns.length) fail('invalid-value', '$', 'table and patterns must be nonempty');
         unique(table, '$.table');
         unique(patterns, '$.patterns');
+        const firstRow = table.at(0);
+        if (firstRow === undefined) fail('invalid-value', '$.table', 'table must be nonempty');
+        const memo = evaluationMemo();
+        const budget = expansionBudget(firstRow, memo);
         for (const [rowIndex, current] of table.entries()) {
+            memo.references.clear(); memo.counts.clear(); memo.singletons.clear();
+            budget.reset(current);
             for (const [patternIndex, item] of patterns.entries()) {
                 const path = `$.table[${rowIndex}]:patterns[${patternIndex}]`;
-                references(item.tokens, current, path, [], 0);
-                for (const tip of item.tips) references(tip.tokens, current, path, [], 0);
+                references(item.tokens, current, path, [], 0, memo);
+                for (const tip of item.tips) references(tip.tokens, current, path, [], 0, memo);
                 for (const itemToken of item.tokens) {
-                    if (typeof itemToken !== 'string' && itemToken.type === 'hide') answerVariantCount(itemToken.value, current, path, 0);
+                    if (typeof itemToken !== 'string' && itemToken.type === 'hide') answerVariantCount(itemToken.value, current, path, 0, memo);
+                }
+                budget.render(item.tokens, `${path}.tokens`);
+                for (const [tipIndex, tip] of item.tips.entries()) budget.render(tip.tokens, `${path}.tips[${tipIndex}]`);
+                for (const itemToken of item.tokens) if (typeof itemToken !== 'string' && itemToken.type === 'hide') {
+                    budget.answers(itemToken.value, `${path}.answer`);
+                    if (itemToken.answer.mode === 'choice_from_field') {
+                        const choices = getRowValue(current, itemToken.answer.field);
+                        if (choices.kind === 'some' && isTokenMatrix(choices.value)) {
+                            for (const [choiceIndex, choice] of choices.value.entries()) budget.render(choice, `${path}.choices[${choiceIndex}]`);
+                        }
+                    }
                 }
             }
         }

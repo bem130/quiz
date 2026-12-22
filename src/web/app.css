@@ -23,14 +23,15 @@ label, small { color: var(--muted); }
 a { color: var(--accent); }
 h1, h2, h3, p { margin: .5rem 0 1rem; }
 h1 { font-size: 1.5rem; } h2 { font-size: 1.3rem; }
-#app { padding: .5rem; height: 100dvh; display: flex; flex-direction: column; }
+#app { padding: .5rem; height: 100dvh; display: flex; flex-direction: column; overflow: auto; }
 .app-header { flex: 0 0 auto; display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; padding: .5rem 0; }
 .app-message { flex: 0 0 auto; }
-.app-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.app-view { flex: 1 1 auto; min-height: min(20rem, 65dvh); display: flex; flex-direction: column; }
 .app-view > .panel { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-.app-view > .panel.quiz-panel { overflow: hidden; }
+.app-view > .panel.quiz-panel { overflow: auto; }
 .app-view > section { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
 .app-header h1 { margin: 0 auto 0 0; }
+.app-header > span { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 .theme-control { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 .theme-current { color: var(--muted); font-size: .9rem; }
 .theme-toggle { border-color: var(--accent); }
@@ -42,7 +43,7 @@ h1 { font-size: 1.5rem; } h2 { font-size: 1.3rem; }
 .settings-form input[type='number'] { justify-self: start; }
 .settings-selects { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .5rem; }
 .settings-selects select { flex: 1 1 9rem; min-width: 0; margin: 0; }
-.menu-widgets { flex: 0 0 auto; max-height: 34%; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); grid-auto-rows: max-content; gap: 1rem; margin-bottom: 1rem; }
+.menu-widgets { flex: 0 0 auto; max-height: 34%; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); grid-auto-rows: max-content; gap: 1rem; margin-bottom: 1rem; }
 .widget h2 { margin-top: 0; font-size: 1.1rem; }
 .widget-entries { display: flex; flex-direction: column; gap: .5rem; }
 .widget-entry { display: block; width: 100%; text-align: left; margin: 0; }
@@ -88,7 +89,7 @@ summary { cursor: pointer; min-height: 44px; }
 .result-item { margin: 1rem 0; padding: .75rem; border-bottom: 1px solid var(--border); }
 .editor-host { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .quiz-panel { display: flex; gap: 1rem; }
-.session-main { flex: 3 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.session-main { flex: 3 1 0; min-width: 0; min-height: min-content; display: flex; flex-direction: column; }
 .session-side { flex: 2 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); padding-left: 1rem; }
 .side-section { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
 .side-section.collapsed { flex: 0 0 auto; }
@@ -97,7 +98,7 @@ summary { cursor: pointer; min-height: 44px; }
 .mistake-toggle { margin-left: auto; }
 .session-head { flex: 0 0 auto; display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
 .session-head p { margin: 0; }
-.session-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; justify-content: flex-start; justify-content: safe center; }
+.session-body { flex: 1 1 auto; min-height: 8rem; overflow-y: auto; display: flex; flex-direction: column; justify-content: flex-start; justify-content: safe center; }
 .session-foot { flex: 0 0 auto; }
 .session-actions { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: flex-end; }
 .mistake-head { flex: 0 0 auto; display: flex; align-items: center; gap: .5rem; }

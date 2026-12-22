@@ -160,7 +160,7 @@ async function nextVersion(original: string, output: string, version: string): P
         build: { outDir: output, emptyOutDir: false, target: 'es2022', lib: { entry: path.resolve('src/service-worker.ts'), formats: ['iife'], name: 'QuizServiceWorker', fileName: () => 'sw.js' } }
     });
 }
-type VersionServer = Readonly<{ baseURL: string; nextVersion: string; editorAsset: string; mimeAsset: string; mimeAssetHash: string; requests: readonly string[]; publish(): void; breakInstall(): void; breakMimeInstall(): void; repairInstall(): void; denyAsset(asset: string): void; close(): Promise<void> }>;
+type VersionServer = Readonly<{ baseURL: string; nextVersion: string; editorAsset: string; mimeAsset: string; mimeAssetHash: string; requests: readonly string[]; publish(): void; breakInstall(): void; breakMimeInstall(): void; repairInstall(): void; denyAsset(asset: string): void; holdData(): void; releaseData(): void; close(): Promise<void> }>;
 async function versionServer(): Promise<VersionServer> {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'quiz-pwa-update-'));
     const original = path.resolve('dist'); const next = path.join(directory, 'next');
@@ -179,12 +179,21 @@ async function versionServer(): Promise<VersionServer> {
     let brokenInstall = false;
     let brokenMime = false;
     let current = original;
+    let dataGate = Promise.resolve();
+    let releaseData = (): void => undefined;
     const server = createServer((request, response) => {
         async function serve(): Promise<void> {
             const url = new URL(request.url ?? '/', 'http://127.0.0.1');
             if (!url.pathname.startsWith('/quiz/')) { response.writeHead(404).end(); return; }
             const relative = decodeURIComponent(url.pathname.slice('/quiz/'.length)) || 'index.html';
             requests.push(relative);
+            if (relative === 'slow-data.json') {
+                response.writeHead(200, { 'Content-Type': 'application/json' });
+                response.write('{');
+                await dataGate;
+                response.end(`"payload":"${'x'.repeat(5 * 1024 * 1024)}"}`);
+                return;
+            }
             if (denied.has(relative)) { response.writeHead(404, { 'Cache-Control': 'no-store' }).end(); return; }
             if (brokenInstall && relative === fontAsset) { response.writeHead(200, { 'Content-Type': 'font/woff2', 'Cache-Control': 'no-store' }).end('corrupt font'); return; }
             const file = path.resolve(current, relative);
@@ -205,6 +214,8 @@ async function versionServer(): Promise<VersionServer> {
         baseURL: `http://127.0.0.1:${address.port}/quiz/`, nextVersion: nextId, editorAsset, mimeAsset, mimeAssetHash, requests,
         publish() { current = next; }, breakInstall() { brokenInstall = true; current = next; }, breakMimeInstall() { brokenMime = true; current = next; },
         repairInstall() { brokenInstall = false; brokenMime = false; denied.clear(); }, denyAsset(asset) { denied.add(asset); },
+        holdData() { dataGate = new Promise<void>(resolve => { releaseData = resolve; }); },
+        releaseData() { releaseData(); },
         async close() {
             await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
             expect(path.dirname(directory)).toBe(os.tmpdir()); expect(path.basename(directory).startsWith('quiz-pwa-update-')).toBe(true);
@@ -212,6 +223,39 @@ async function versionServer(): Promise<VersionServer> {
         }
     };
 }
+
+test('native SWは遅い大JSONの本文完了やcache判定を待たずページへ応答する', async ({ page }) => {
+    const server = await versionServer();
+    try {
+        await page.goto(server.baseURL); await ready(page);
+        server.holdData();
+        // 本文の残りはNode側gateで停止。SWが全量bufferするとこのevaluateが完了しない。
+        const received = await page.evaluate(async () => {
+            const response = await fetch('slow-data.json');
+            const reader = response.body?.getReader();
+            if (!reader) throw new Error('Response body missing');
+            const first = await reader.read();
+            // page側も後で読み切り、teeのcancelが他方の終了を待つ条件を再現する。
+            Reflect.set(window, '__slowReader', reader);
+            return { status: response.status, first: new TextDecoder().decode(first.value) };
+        });
+        expect(received).toEqual({ status: 200, first: '{' });
+        server.releaseData();
+        const bytes = await page.evaluate(async () => {
+            const value: unknown = Reflect.get(window, '__slowReader');
+            if (!(value instanceof ReadableStreamDefaultReader)) throw new Error('Reader missing');
+            let size = 1;
+            for (;;) {
+                const next: ReadableStreamReadResult<unknown> = await value.read();
+                if (next.done) break;
+                if (!(next.value instanceof Uint8Array)) throw new Error('Invalid response chunk');
+                size += next.value.byteLength;
+            }
+            return size;
+        });
+        expect(bytes).toBeGreaterThan(5 * 1024 * 1024);
+    } finally { server.releaseData(); await server.close(); }
+});
 async function waiting(page: Page): Promise<void> {
     await page.evaluate(async () => { await (await navigator.serviceWorker.getRegistration())?.update(); });
     await expect.poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state), { timeout: 30_000 }).toBe('installed');

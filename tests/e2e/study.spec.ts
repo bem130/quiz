@@ -95,7 +95,7 @@ test('時間指定の締切で未回答をtimeoutとして原子的に保存し�
     expect(schedule.lastAnsweredAt).toEqual({ kind: 'some', value: attempt.answeredAt });
     await page.clock.runFor(1000);
     await expect(page.getByRole('heading', { name: '結果', exact: true })).toBeVisible();
-    await expect(page.getByText('終了理由: time', { exact: true })).toBeVisible();
+    await expect(page.getByText('終了理由: 制限時間に到達', { exact: true })).toBeVisible();
     const finished = (await snapshot(page)).records;
     expect(finished.attempts).toHaveLength(1); expect(finished.sessions).toHaveLength(1);
     expect(finished.sessions.at(0)?.summary).toMatchObject({ kind: 'some', value: { answered: 1, correct: 0 } });
@@ -125,7 +125,7 @@ test('全候補の学習後はdueまで待ち、同じsessionのまま期限到�
     expect(before.attempts.some(attempt => attempt.questionId === third.questionId)).toBe(true);
     expect(repeated.schedule.find(schedule => schedule.questionId === third.questionId)?.version).toBe(2);
     await page.getByRole('button', { name: '次の問題', exact: true }).click();
-    await expect(page.getByText('終了理由: target', { exact: true })).toBeVisible();
+    await expect(page.getByText('終了理由: 指定した問題数に到達', { exact: true })).toBeVisible();
 });
 
 test('学習の間違い再挑戦は元sessionを変更せず新しいsessionで直ちに出題する', async ({ page }) => {

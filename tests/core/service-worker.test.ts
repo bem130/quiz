@@ -42,7 +42,7 @@ class MemoryCaches {
 type Listener = (event: unknown) => void;
 type StaticFixture = Readonly<{ url: string; body: string; type: string }>;
 function isListener(value: unknown): value is Listener { return typeof value === 'function'; }
-async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = []): Promise<Readonly<{
+async function workerHarness(version = 'v1', storage = new MemoryCaches(), activeClients = true, extra: readonly StaticFixture[] = [], fetchOverride?: (request: Request | string) => Promise<Response>): Promise<Readonly<{
     caches: MemoryCaches; events: Map<string, Listener>; requests: string[];
     setOffline(value: boolean): void; setCorrupt(value: boolean): void;
     skipped(): boolean; request(request: Request): Promise<Response>; install(): Promise<void>; activate(): Promise<void>;
@@ -66,6 +66,7 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
             addEventListener(type: string, handler: unknown) { if (!isListener(handler)) throw new Error('listener'); events.set(type, handler); }
         },
         fetch: (request: Request | string): Promise<Response> => {
+            if (fetchOverride) return fetchOverride(request);
             const url = typeof request === 'string' ? request : request.url;
             requests.push(url);
             if (offline) return Promise.reject(new Error('offline'));
@@ -84,12 +85,52 @@ async function workerHarness(version = 'v1', storage = new MemoryCaches(), activ
         caches: storage, events, requests, setOffline(value) { offline = value; }, setCorrupt(value) { corrupt = value; }, skipped() { return skipped; },
         async request(request) {
             let response = Promise.resolve(Response.error());
-            events.get('fetch')?.({ request, respondWith(value: Promise<Response>) { response = value; } });
-            return response;
+            let background = Promise.resolve();
+            events.get('fetch')?.({ request, respondWith(value: Promise<Response>) { response = value; }, waitUntil(value: Promise<void>) { background = value; } });
+            const result = await response; await background; return result;
         },
         install() { return lifetime('install'); }, activate() { return lifetime('activate'); }
     };
 }
+
+await test('大きな本文を読み終える前に応答し、cache上限超過時も未消費teeのcancelを待たない', async () => {
+    let pulled = 0;
+    const size = 16 * 1024 * 1024;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+            if (pulled >= size) controller.close();
+            else { pulled += 65536; controller.enqueue(new Uint8Array(65536)); }
+        }
+    }), { headers: { 'Content-Type': 'application/json' } })));
+    let response = Promise.resolve(Response.error()); let background = Promise.resolve();
+    worker.events.get('fetch')?.({ request: new Request('https://external.test/large.json'),
+        respondWith(value: Promise<Response>) { response = value; }, waitUntil(value: Promise<void>) { background = value; } });
+    const received = await response;
+    assert.ok(pulled < size, `応答前に${pulled}byteを全量読み込んだ`);
+    await background;
+    // キャッシュ側の先読みは上限＋stream/teeの小さな先読み分に留まる。
+    assert.ok(pulled < 5 * 1024 * 1024, `${pulled}byteまで不要に先読みした`);
+    assert.equal([...worker.caches.values.values()].flatMap(cache => [...cache.entries.keys()]).length, 0);
+    assert.equal((await received.arrayBuffer()).byteLength, size);
+});
+
+await test('背景cache保存後も500とofflineは保存値を返し、404で削除した値を復活させない', async () => {
+    let status = 200; let offline = false;
+    const worker = await workerHarness('v1', new MemoryCaches(), true, [], () => {
+        if (offline) return Promise.reject(new Error('offline'));
+        return Promise.resolve(new Response('{"saved":true}', { status, headers: { 'Content-Type': 'application/json' } }));
+    });
+    const request = new Request('https://external.test/cache.json');
+    assert.equal(await (await worker.request(request)).text(), '{"saved":true}');
+    status = 500;
+    assert.equal((await worker.request(request)).status, 200);
+    offline = true;
+    assert.equal((await worker.request(request)).status, 200);
+    offline = false; status = 404;
+    assert.equal((await worker.request(request)).status, 404);
+    offline = true;
+    assert.equal((await worker.request(request)).type, 'error');
+});
 
 await test('installは全資産のhashを確認し、HTMLが200で返る欠損assetも拒否する', async () => {
     const worker = await workerHarness();

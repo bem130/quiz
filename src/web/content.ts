@@ -1,14 +1,10 @@
-import katex from 'katex';
-import 'katex/dist/katex.min.css';
+import { renderMath } from './math.ts';
 import './rich-text.css';
-import initRDKit from '@rdkit/rdkit';
-import type { MainModule } from '@rdkit/rdkit';
-import rdkitWasmUrl from '@rdkit/rdkit/RDKit_minimal.wasm?url';
 import { parseContentToSegments, plainText } from '../core/content.ts';
 import type { ContentSegment } from '../core/content.ts';
 import { getRowValue } from '../core/model.ts';
 import type { Palette, Row, RowValue, SmilesToken, Token, TextSource } from '../core/model.ts';
-import { none, some } from '../core/result.ts';
+import { none } from '../core/result.ts';
 import type { Option } from '../core/result.ts';
 import { fetchText, resolveHttpUrl } from './network.ts';
 import { sanitizeSvg } from './svg.ts';
@@ -21,7 +17,6 @@ export type RenderContext = Readonly<{
     isCurrent: () => boolean;
     assets?: Pick<QuizStorage, 'getAsset' | 'saveAsset'>;
 }>;
-let rdkit: Option<Promise<MainModule>> = none;
 const DEFAULT_ROW: Row = { id: 'display', conceptId: none, fields: {} };
 
 function appendSegments(parent: HTMLElement, segments: readonly ContentSegment[]): void {
@@ -32,7 +27,7 @@ function appendSegments(parent: HTMLElement, segments: readonly ContentSegment[]
             case 'Math': {
                 const span = document.createElement('span');
                 span.className = 'math';
-                katex.render(segment.tex, span, { throwOnError: false, trust: false, strict: 'warn', maxExpand: 1000, displayMode: segment.display });
+                renderMath(segment.tex, span, segment.display);
                 parent.append(span);
                 break;
             }
@@ -116,15 +111,11 @@ function svgMarkup(target: HTMLElement, source: string, alt: string, context: Re
 }
 async function renderSmiles(target: HTMLElement, smiles: string, context: RenderContext, token: SmilesToken): Promise<void> {
     try {
-        const loading = rdkit.kind === 'some' ? rdkit.value : initRDKit({ locateFile: () => rdkitWasmUrl });
-        rdkit = some(loading);
-        const module = await loading;
-        const molecule = module.get_mol(smiles) ?? module.get_qmol(smiles);
-        if (!molecule) { if (context.isCurrent() && target.isConnected) graphicFailure(target, smiles, 'SMILESが不正'); return; }
-        try { svgMarkup(target, molecule.get_svg(480, 280), `化学構造: ${smiles}`, context, token); }
-        finally { molecule.delete(); }
+        if (!context.isCurrent()) return;
+        const { moleculeSvg } = await import('./chemistry.ts');
+        const drawing = await moleculeSvg(smiles, () => context.isCurrent() && target.isConnected);
+        if (drawing.kind === 'some') svgMarkup(target, drawing.value, `化学構造: ${smiles}`, context, token);
     } catch (error) {
-        rdkit = none;
         if (context.isCurrent() && target.isConnected) graphicFailure(target, smiles, error instanceof Error ? error.message : '化学描画の初期化失敗');
     }
 }
@@ -202,7 +193,7 @@ export function renderTokens(tokens: readonly Token[], row: Row = DEFAULT_ROW, c
                 wrapper.append(ruby);
                 break;
             }
-            case 'katex': katex.render(sourceText(token.source, row), wrapper, { throwOnError: false, trust: false, maxExpand: 1000 }); break;
+            case 'katex': renderMath(sourceText(token.source, row), wrapper); break;
             case 'hide': {
                 if (token.display === 'none') continue;
                 wrapper.classList.add('answer-blank');

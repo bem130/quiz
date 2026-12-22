@@ -60,6 +60,61 @@ type SvgNode = {
     ownWork: number; vertices: number;
 };
 let nextImageId = 0;
+type TemplatePatch = Readonly<{ index: number; name: string; value: string }>;
+type SvgTemplate = Readonly<{ root: SVGSVGElement; prefix: string; patches: readonly TemplatePatch[]; characters: number; elements: number }>;
+// This is a bounded working set, not a second copy of every picture in a quiz.
+// Templates are private detached nodes; callers receive independent DOM and IDs.
+const TEMPLATE_LIMITS = { entries: 64, characters: 1_000_000, elements: 12_000 } as const;
+const templates = new Map<string, SvgTemplate>();
+let templateCharacters = 0;
+let templateElements = 0;
+
+function rememberTemplate(key: string, root: SVGSVGElement, prefix: string): void {
+    const copy = root.cloneNode(true);
+    if (!(copy instanceof SVGSVGElement)) return;
+    copy.setAttribute('aria-label', '');
+    const nodes = [copy, ...Array.from(copy.querySelectorAll('*'))];
+    const characters = key.length;
+    if (characters > TEMPLATE_LIMITS.characters || nodes.length > TEMPLATE_LIMITS.elements) return;
+    const patches: TemplatePatch[] = [];
+    for (const [index, node] of nodes.entries()) for (const attribute of Array.from(node.attributes)) {
+        if (attribute.value.includes(prefix) && (attribute.name === 'id' || attribute.name === 'class' || attribute.name === 'href' || PAINT.has(attribute.name) || REFERENCES.has(attribute.name))) {
+            patches.push({ index, name: attribute.name, value: attribute.value });
+        }
+    }
+    while (templates.size >= TEMPLATE_LIMITS.entries || templateCharacters + characters > TEMPLATE_LIMITS.characters || templateElements + nodes.length > TEMPLATE_LIMITS.elements) {
+        const oldest = templates.entries().next().value;
+        if (!oldest) break;
+        templates.delete(oldest[0]); templateCharacters -= oldest[1].characters; templateElements -= oldest[1].elements;
+    }
+    templates.set(key, { root: copy, prefix, patches, characters, elements: nodes.length });
+    templateCharacters += characters; templateElements += nodes.length;
+}
+
+/** Exact source and palette match is required before reusing a validated template. */
+export function sanitizeSvg(source: string, alt: string, palette?: Palette): Result<SVGSVGElement, SvgError> {
+    if (!alt.trim() || source.length > SVG_LIMITS.source) return invalid('説明の欠損、サイズ超過、またはXML宣言の不正');
+    // Oversized pictures still pass through the full validator, without being retained.
+    const key = source.length <= TEMPLATE_LIMITS.characters ? `${JSON.stringify(palette ?? {})}\0${source}` : '';
+    const template = key ? templates.get(key) : undefined;
+    if (template) {
+        const copy = template.root.cloneNode(true);
+        if (!(copy instanceof SVGSVGElement)) return invalid('SVG rootを複製できない');
+        const nodes = [copy, ...Array.from(copy.querySelectorAll('*'))];
+        const prefix = `quiz-svg-${++nextImageId}-`;
+        for (const patch of template.patches) {
+            const node = nodes.at(patch.index);
+            if (!node) return invalid('SVGの内部参照を複製できない');
+            node.setAttribute(patch.name, patch.value.replaceAll(template.prefix, prefix));
+        }
+        copy.setAttribute('aria-label', plainText(alt));
+        templates.delete(key); templates.set(key, template);
+        return ok(copy);
+    }
+    const result = compileSvg(source, alt, palette);
+    if (result.ok && key) rememberTemplate(key, result.value, `quiz-svg-${nextImageId}-`);
+    return result;
+}
 
 function invalid(detail: string): Result<never, SvgError> { return err({ kind: 'invalid-svg', detail }); }
 function unsafe(detail: string): Result<never, SvgError> { return err({ kind: 'unsafe-svg', detail }); }
@@ -168,7 +223,7 @@ function checkWork(nodes: readonly SvgNode[], order: readonly number[]): Result<
  * 生DOM/innerHTMLを挿入せず、URL・CSS・namespace・参照予算を検証する。
  * サブセットと資源上限の契約はdoc/svg-subset.mdに記載する。
  */
-export function sanitizeSvg(source: string, alt: string, palette?: Palette): Result<SVGSVGElement, SvgError> {
+function compileSvg(source: string, alt: string, palette?: Palette): Result<SVGSVGElement, SvgError> {
     const paletteTokens = resolveTokens(palette);
     let usesPalette = false;
     if (!alt.trim() || source.length > SVG_LIMITS.source || /<!DOCTYPE|<!ENTITY|<\?/i.test(source.replace(/^\s*<\?xml\s[^?]*\?>/, ''))) return invalid('説明の欠損、サイズ超過、またはXML宣言の不正');

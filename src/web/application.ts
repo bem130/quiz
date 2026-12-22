@@ -24,6 +24,9 @@ import { shareQr, shareUrl, sharedEntries, sharedScope } from './sharing.ts';
 import { currentPublishedPage, publishedPages } from './published-sharing.ts';
 import type { PublishedPages } from './published-sharing.ts';
 import { clearAppCache } from './cache-reset.ts';
+import { captureMenuUi, restoreMenuUi } from './menu-ui-state.ts';
+import { installTouchActivationGuard } from './touch-activation.ts';
+import { finishReasonLabel, resultLabel } from './result-labels.ts';
 
 type LoadedPackage = Readonly<{ record: PackageRecord; quiz: QuizFile; prepared: PreparedQuiz }>;
 type Preferences = Readonly<{ theme: 'light' | 'dark' | 'black'; font: 'sans' | 'serif'; scale: number; mode: 'study' | 'test'; completion: 'questions' | 'time' | 'drain'; count: number; minutes: number }>;
@@ -100,6 +103,10 @@ export class QuizApplication {
     private sharedInputError: Option<string> = none;
     private mistakesOpen: boolean | null = null;
     private published: Option<PublishedPages> = none;
+    private menuComposing = false;
+    private pendingMenuRender = false;
+    private discardMenuUi = false;
+    private menuPatternCounts = new Map<string, number>();
 
     constructor(host: HTMLElement) {
         this.host = host;
@@ -117,7 +124,13 @@ export class QuizApplication {
             if (document.fullscreenElement) await document.exitFullscreen(); else await this.host.requestFullscreen();
         }));
         host.replaceChildren(header, this.message, this.view);
+        installTouchActivationGuard(host);
         this.syncThemeControls();
+        this.view.addEventListener('compositionstart', () => { if (this.state.kind === 'ready' && this.state.screen.kind === 'menu') this.menuComposing = true; });
+        this.view.addEventListener('compositionend', () => {
+            this.menuComposing = false;
+            requestAnimationFrame(() => { if (this.pendingMenuRender && !this.menuComposing) { this.pendingMenuRender = false; this.render(); } });
+        });
         window.addEventListener('beforeunload', (event) => {
             if ((this.editor.kind === 'some' && this.editor.value.isDirty()) || this.isSaving()) { event.preventDefault(); event.returnValue = ''; }
         });
@@ -156,6 +169,7 @@ export class QuizApplication {
         if (this.storage.kind === 'some') this.storage.value.close();
         this.storage = none;
         this.replacingPreferences = false; this.view.inert = false;
+        this.menuComposing = false; this.pendingMenuRender = false;
         this.busy = false;
         this.state = { kind: 'loading' }; this.render();
         let connection: Option<QuizStorage> = none;
@@ -481,9 +495,14 @@ export class QuizApplication {
             this.view.replaceChildren(recovery); return;
         }
         const state = this.state;
+        if (state.screen.kind !== 'menu') this.menuComposing = false;
         this.headerUser.textContent = state.data.users.find(user => user.id === state.data.userId)?.name ?? 'Guest';
         this.applyAppearance(state.preferences);
         if (state.screen.kind === 'editor' && this.editor.kind === 'some') return;
+        if (state.screen.kind === 'menu' && this.menuComposing && this.view.querySelector('.menu-layout')) { this.pendingMenuRender = true; return; }
+        this.pendingMenuRender = false;
+        const menuUi = state.screen.kind === 'menu' && !this.discardMenuUi && this.view.querySelector('.menu-layout') ? captureMenuUi(this.view) : null;
+        this.discardMenuUi = false;
         const focused = document.activeElement instanceof HTMLElement ? document.activeElement.dataset['focusKey'] : '';
         this.renderGeneration += 1;
         this.view.replaceChildren();
@@ -494,11 +513,22 @@ export class QuizApplication {
             case 'editor': break;
             case 'starting': this.view.append(element('p', 'クイズを準備中…')); break;
         }
-        if (focused) {
+        if (menuUi !== null) restoreMenuUi(this.view, menuUi);
+        else if (focused) {
             const target = this.view.querySelector(`[data-focus-key="${CSS.escape(focused)}"]`);
             if (target instanceof HTMLElement) target.focus({ preventScroll: true });
         }
         this.syncThemeControls();
+    }
+
+    private setMenuSelection(selected: readonly PatternId[]): void {
+        if (this.state.kind !== 'ready' || this.state.screen.kind !== 'menu' || this.busy) return;
+        this.state = { ...this.state, selected: [...new Set(selected)] };
+        const ids = new Set<string>(this.state.selected);
+        for (const input of this.view.querySelectorAll('input[data-pattern-id]')) if (input instanceof HTMLInputElement) input.checked = ids.has(input.dataset['patternId'] ?? '');
+        const capacity = this.state.selected.reduce((sum, id) => sum + (this.menuPatternCounts.get(id) ?? 0), 0);
+        const label = this.view.querySelector('[data-menu-capacity]'); if (label) label.textContent = `選択範囲: ${capacity}問`;
+        for (const button of this.view.querySelectorAll('[data-menu-selection-action]')) if (button instanceof HTMLButtonElement) button.disabled = this.busy || capacity === 0;
     }
 
     private selectionShareUrl(selected: readonly PatternId[]): string {
@@ -529,8 +559,10 @@ export class QuizApplication {
     private renderDraftImport(parent: HTMLElement): void {
         const section = element('details'); section.append(element('summary', 'JSONを新規草稿へ取り込む'));
         const path = element('input'); path.value = this.draftImportPath; path.setAttribute('aria-label', '取込先の新規草稿パス');
+        path.dataset['uiControlled'] = '';
         path.addEventListener('input', () => { this.draftImportPath = path.value; });
         const input = element('textarea'); input.value = this.draftImportText; input.rows = 6; input.setAttribute('aria-label', '取り込むv3問題JSON');
+        input.dataset['uiControlled'] = '';
         input.addEventListener('input', () => { this.draftImportText = input.value; });
         section.append(path, input, this.button('クリップボードを読み込む', async () => {
             const previous = input.value;
@@ -580,9 +612,8 @@ export class QuizApplication {
         };
         const selectPackage = (loaded: LoadedPackage): void => {
             if (this.state.kind !== 'ready') return;
-            this.state = { ...this.state, selected: [...new Set(loaded.prepared.candidates.map((candidate) => candidate.patternId))] };
+            this.setMenuSelection(loaded.prepared.candidates.map((candidate) => candidate.patternId));
             this.inform(`「${plainText(loaded.quiz.title)}」を選択した。`);
-            this.render();
         };
         const packageEntry = (loaded: LoadedPackage, meta: string): HTMLButtonElement =>
             makeEntry((title) => title.append(richText(loaded.quiz.title)), meta, () => selectPackage(loaded));
@@ -621,9 +652,8 @@ export class QuizApplication {
             const candidate = loaded.prepared.candidates.find((item) => item.patternId === patternId); if (!candidate) return [];
             return [makeEntry((title) => title.append(richText(loaded.quiz.title), document.createTextNode(' / '), richText(candidate.pattern.label)), `ミス${count}件`, () => {
                 if (this.state.kind !== 'ready') return;
-                this.state = { ...this.state, selected: [candidate.patternId] };
+                this.setMenuSelection([candidate.patternId]);
                 this.inform(`「${plainText(loaded.quiz.title)} / ${plainText(candidate.pattern.label)}」を選択した。`);
-                this.render();
             })];
         });
         grid.append(
@@ -636,28 +666,33 @@ export class QuizApplication {
 
     private renderMenu(state: ReadyState): void {
         const layout = element('main', '', 'menu-layout');
+        layout.dataset['uiKey'] = 'menu-layout'; layout.dataset['menuScroll'] = '';
+        this.menuPatternCounts = new Map();
+        for (const loaded of state.data.packages) for (const candidate of loaded.prepared.candidates) this.menuPatternCounts.set(candidate.patternId, (this.menuPatternCounts.get(candidate.patternId) ?? 0) + 1);
         const scope = element('section', '', 'panel'); scope.append(element('h2', '出題範囲'));
+        scope.dataset['uiKey'] = 'menu-scope'; scope.dataset['menuScroll'] = '';
         if (this.sharedInputError.kind === 'some') { const notice = element('p', this.sharedInputError.value, 'warning'); notice.setAttribute('role', 'alert'); scope.append(notice); }
         scope.append(this.button('すべて選択', () => {
-            if (this.state.kind === 'ready') { this.state = { ...this.state, selected: [...new Set(this.state.data.packages.flatMap((item) => item.prepared.candidates.map((candidate) => candidate.patternId)))] }; this.render(); }
+            if (this.state.kind === 'ready') this.setMenuSelection(this.state.data.packages.flatMap((item) => item.prepared.candidates.map((candidate) => candidate.patternId)));
         }, this.busy));
-        scope.append(this.button('選択を解除', () => { if (this.state.kind === 'ready') { this.state = { ...this.state, selected: [] }; this.render(); } }, this.busy));
+        scope.append(this.button('選択を解除', () => this.setMenuSelection([]), this.busy));
         const folders = new Map<string, PatternId[]>();
         for (const loaded of state.data.packages) for (const folder of folderKeys(loaded.record.source)) folders.set(folder, [...new Set([...(folders.get(folder) ?? []), ...loaded.prepared.candidates.map((candidate) => candidate.patternId)])]);
         if (folders.size) {
             const groups = element('details'); groups.append(element('summary', 'フォルダから範囲を選択'));
             for (const [folder, ids] of folders) {
                 const item = element('p', folder);
-                item.append(this.button('このフォルダを選択', () => { if (this.state.kind === 'ready') { this.state = { ...this.state, selected: ids }; this.render(); } }, this.busy), this.button('このフォルダを共有', () => this.showShare(ids), this.busy || ids.length === 0)); groups.append(item);
+                item.append(this.button('このフォルダを選択', () => this.setMenuSelection(ids), this.busy), this.button('このフォルダを共有', () => this.showShare(ids), this.busy || ids.length === 0)); groups.append(item);
             }
             scope.append(groups);
         }
         for (const loaded of state.data.packages) {
             const card = element('fieldset', '', 'quiz-card');
+            card.dataset['uiKey'] = `package:${loaded.record.id}`; card.dataset['menuAnchor'] = '';
             const legend = element('legend'); legend.append(richText(loaded.quiz.title)); card.append(legend);
             const description = element('p'); description.append(richText(loaded.quiz.description)); card.append(description);
             card.append(element('small', `${loaded.prepared.capacity}問 / ${loaded.record.source}`));
-            card.append(this.button('この題庫を選択', () => { if (this.state.kind === 'ready') { this.state = { ...this.state, selected: [...new Set(loaded.prepared.candidates.map((candidate) => candidate.patternId))] }; this.render(); } }, this.busy));
+            card.append(this.button('この題庫を選択', () => this.setMenuSelection(loaded.prepared.candidates.map(candidate => candidate.patternId)), this.busy));
             const favorite = state.data.favorites.includes(loaded.record.id);
             const star = this.button(favorite ? '★ お気に入り解除' : '☆ お気に入り', async () => {
                 if (this.state.kind !== 'ready') return;
@@ -672,6 +707,7 @@ export class QuizApplication {
                 this.render();
             }, this.busy);
             star.setAttribute('aria-pressed', String(favorite));
+            star.dataset['uiKey'] = 'favorite';
             star.setAttribute('aria-label', favorite ? 'お気に入りから外す' : 'お気に入りに追加する');
             card.append(star);
             if (/^https?:\/\//u.test(loaded.record.source)) card.append(this.button('この題庫を削除', async () => {
@@ -696,10 +732,10 @@ export class QuizApplication {
                 const label = element('label', '', 'pattern-choice');
                 const input = element('input'); input.type = 'checkbox'; input.checked = identity !== undefined && state.selected.includes(identity); input.disabled = this.busy || !identity;
                 input.dataset['focusKey'] = `${loaded.record.id}:${pattern.id}`;
+                if (identity !== undefined) input.dataset['patternId'] = identity;
                 input.addEventListener('change', () => {
                     if (this.state.kind !== 'ready' || !identity) return;
-                    this.state = { ...this.state, selected: input.checked ? [...new Set([...this.state.selected, identity])] : this.state.selected.filter((id) => id !== identity) };
-                    this.render();
+                    this.setMenuSelection(input.checked ? [...this.state.selected, identity] : this.state.selected.filter(id => id !== identity));
                 });
                 label.append(input, richText(pattern.label), element('span', ` ${candidates.length}問`)); card.append(label);
             }
@@ -708,6 +744,7 @@ export class QuizApplication {
         }
         if (!state.data.packages.length) scope.append(element('p', '題庫がない。entryを追加するか、草稿を作成できる。'));
         const controls = element('section', '', 'panel'); controls.append(element('h2', '出題設定'));
+        controls.dataset['uiKey'] = 'menu-controls'; controls.dataset['menuScroll'] = '';
         const mode = element('select'); mode.setAttribute('aria-label', '学習・テスト');
         for (const [value, label] of [['study', '学習'], ['test', 'テスト']]) { const option = element('option', label); option.value = value ?? ''; option.selected = state.preferences.mode === value; mode.append(option); }
         mode.addEventListener('change', () => this.run(() => {
@@ -739,24 +776,27 @@ export class QuizApplication {
         form.append(selects, element('label', '問題数'), count, element('label', '制限時間（分）'), minutes);
         controls.append(form);
         const capacity = state.data.packages.flatMap((item) => item.prepared.candidates).filter((candidate) => state.selected.includes(candidate.patternId)).length;
-        controls.append(element('p', `選択範囲: ${capacity}問`));
+        const capacityLabel = element('p', `選択範囲: ${capacity}問`); capacityLabel.dataset['menuCapacity'] = ''; controls.append(capacityLabel);
         controls.append(this.button('クイズを開始', async () => {
-            const questions = Number(count.value); const duration = Number(minutes.value);
-            if (!Number.isInteger(questions) || questions < 1 || questions > 1000 || !Number.isFinite(duration) || duration < 1 || duration > 180) { this.inform('問題数と時間を有効な範囲で指定する。'); return; }
             if (this.state.kind !== 'ready') return;
+            const questions = count.disabled ? this.state.preferences.count : Number(count.value);
+            const duration = minutes.disabled ? this.state.preferences.minutes : Number(minutes.value);
+            if (!Number.isInteger(questions) || questions < 1 || questions > 1000 || !Number.isFinite(duration) || duration < 1 || duration > 180) { this.inform('問題数と時間を有効な範囲で指定する。'); return; }
             const preferences = { ...this.state.preferences, count: questions, minutes: duration };
             await this.savePreferences(preferences);
             await this.begin();
         }, this.busy || capacity === 0));
         controls.append(this.button('共有URLをコピー', async () => {
-            await navigator.clipboard.writeText(this.selectionShareUrl(state.selected)); this.inform('共有URLをコピーした。');
+            if (this.state.kind === 'ready') await navigator.clipboard.writeText(this.selectionShareUrl(this.state.selected)); this.inform('共有URLをコピーした。');
         }, capacity === 0));
-        controls.append(this.button('共有URL・QRを表示', () => this.showShare(state.selected), capacity === 0));
+        controls.append(this.button('共有URL・QRを表示', async () => { if (this.state.kind === 'ready') await this.showShare(this.state.selected); }, capacity === 0));
+        for (const button of controls.querySelectorAll('button')) button.dataset['menuSelectionAction'] = '';
         controls.append(this.button('草稿を編集', () => this.openEditor(), this.busy));
         this.renderDraftImport(controls);
         this.renderPreferences(controls, state);
         this.renderStorage(controls);
-        layout.append(scope, controls); this.view.append(this.renderWidgets(state), layout);
+        const widgets = this.renderWidgets(state); widgets.dataset['uiKey'] = 'menu-widgets'; widgets.dataset['menuScroll'] = '';
+        layout.append(scope, controls); this.view.append(widgets, layout);
     }
 
     private renderPreferences(parent: HTMLElement, state: ReadyState): void {
@@ -774,6 +814,7 @@ export class QuizApplication {
             const id = parseUserId(crypto.randomUUID()); if (!id.ok) { this.inform('ユーザーIDを作成できない。'); return; }
             const user = await db.value.createUser({ id: id.value, name: name.value.trim(), createdAt: Date.now() });
             if (!user.ok) { this.inform(user.error.message); return; }
+            name.value = '';
             await db.value.setSetting({ id: 'activeUserId', value: user.value.id }); await this.refreshData();
         }));
         settings.append(this.button('選択ユーザーを削除', async () => {
@@ -854,6 +895,7 @@ export class QuizApplication {
                 const restored = await db.value.restoreBackup(value); if (!restored.ok) { this.inform(restored.error.message); return; }
                 const preferences = await db.value.getSetting('preferences');
                 if (this.state.kind === 'ready' && preferences.ok) this.state = { ...this.state, preferences: preferences.value.kind === 'some' ? preferencesFrom(preferences.value.value) : DEFAULTS };
+                this.discardMenuUi = true;
                 await this.refreshData(); this.inform('バックアップを復元した。別のタブは再読み込みが必要である。');
             });
         }));
@@ -864,6 +906,7 @@ export class QuizApplication {
             await this.replacePreferences(db.value, async () => {
                 const cleared = await db.value.clearAll(); if (!cleared.ok) { this.inform(cleared.error.message); return; }
                 if (this.state.kind === 'ready') this.state = { ...this.state, preferences: DEFAULTS, selected: [] };
+                this.discardMenuUi = true;
                 await this.refreshData(); this.inform('新サイトの全保存データを削除した。');
             });
         }, this.busy || this.replacingPreferences));
@@ -974,6 +1017,8 @@ export class QuizApplication {
         const foot = element('div', '', 'session-foot');
         const actions = element('div', '', 'session-actions');
         const phase = session.phase;
+        const currentPhase = (): boolean => this.state.kind === 'ready' && this.state.screen.kind === 'playing' &&
+            this.state.screen.session.record.id === session.record.id && this.state.screen.session.phase === phase && this.state.screen.idkPrompt === idkPrompt;
         let explanation: HTMLElement | null = null;
         switch (phase.kind) {
             case 'question': case 'saving': case 'answered': {
@@ -986,6 +1031,7 @@ export class QuizApplication {
                 const choices = element('div', '', 'choices');
                 for (const [index, option] of phase.question.options.entries()) {
                     const choice = this.button('', async () => {
+                        if (!currentPhase()) return;
                         if (phase.kind === 'answered' && option.isCorrect) await this.advance();
                         else if (idkPrompt) await this.select({ kind: 'idk', nearestOptionId: some(option.id) });
                         else await this.select({ kind: 'option', optionId: option.id });
@@ -1018,8 +1064,8 @@ export class QuizApplication {
                 }
                 body.append(choices);
                 if (phase.kind === 'question') {
-                    if (idkPrompt) { body.append(element('p', '最も近いと思う選択肢を任意で選べる。正誤判定には影響しない。')); actions.append(this.button('近い選択肢を選ばずスキップ', () => this.select({ kind: 'idk', nearestOptionId: none }))); }
-                    else actions.append(this.button('分からない', () => { if (this.state.kind === 'ready' && this.state.screen.kind === 'playing') { this.state = { ...this.state, screen: { ...this.state.screen, idkPrompt: true } }; this.render(); } }));
+                    if (idkPrompt) { body.append(element('p', '最も近いと思う選択肢を任意で選べる。正誤判定には影響しない。')); actions.append(this.button('近い選択肢を選ばずスキップ', async () => { if (currentPhase()) await this.select({ kind: 'idk', nearestOptionId: none }); })); }
+                    else actions.append(this.button('分からない', () => { if (currentPhase() && this.state.kind === 'ready' && this.state.screen.kind === 'playing') { this.state = { ...this.state, screen: { ...this.state.screen, idkPrompt: true } }; this.render(); } }));
                 }
                 if (phase.kind === 'saving') { body.append(element('p', '回答を保存中…')); actions.append(this.button('保存を再試行', () => this.commit())); }
                 if (phase.kind === 'answered') {
@@ -1035,13 +1081,13 @@ export class QuizApplication {
                     const section = element('section', '', 'side-section explanation-section');
                     section.append(element('p', '解説', 'explanation-title'), explanationBody);
                     explanation = section;
-                    actions.append(this.button('次の問題', () => this.advance()));
+                    actions.append(this.button('次の問題', async () => { if (currentPhase()) await this.advance(); }));
                 }
                 body.append(this.textTools(regions, session.record.id));
                 break;
             }
-            case 'waiting': body.append(element('h2', '次の復習を待っている'), element('p', `${new Date(phase.dueAt).toLocaleTimeString()} に再開する。`)); actions.append(this.button('確認', () => this.advance())); break;
-            case 'ready': actions.append(this.button('次の問題', () => this.advance())); break;
+            case 'waiting': body.append(element('h2', '次の復習を待っている'), element('p', `${new Date(phase.dueAt).toLocaleTimeString()} に再開する。`)); actions.append(this.button('確認', async () => { if (currentPhase()) await this.advance(); })); break;
+            case 'ready': actions.append(this.button('次の問題', async () => { if (currentPhase()) await this.advance(); })); break;
             case 'finished': body.append(element('p', '結果を保存中…')); actions.append(this.button('結果の保存を再試行', () => this.complete(session))); break;
         }
         actions.append(this.button('中断して結果を見る', async () => {
@@ -1109,8 +1155,8 @@ export class QuizApplication {
         const summary = sessionSummary(session, session.record.endedAt.kind === 'some' ? session.record.endedAt.value : Date.now());
         const panel = element('main', '', 'panel'); panel.append(element('h2', '結果'));
         const known = summary.answered - summary.idk;
-        panel.append(element('p', `正答 ${summary.correct} / 回答 ${summary.answered}、全体正答率 ${summary.answered ? Math.round(summary.correct / summary.answered * 100) : 0}%、既知正答率 ${known ? Math.round(summary.correct / known * 100) : 0}%、IDK ${summary.idk}件`));
-        if (session.phase.kind === 'finished') panel.append(element('p', `終了理由: ${session.phase.reason}`));
+        panel.append(element('p', `正答 ${summary.correct} / 回答 ${summary.answered}、全体正答率 ${summary.answered ? Math.round(summary.correct / summary.answered * 100) : 0}%、分からないを除く正答率 ${known ? Math.round(summary.correct / known * 100) : 0}%、分からない ${summary.idk}件`));
+        if (session.phase.kind === 'finished') panel.append(element('p', `終了理由: ${finishReasonLabel(session.phase.reason)}`));
         panel.append(this.button('同じ設定で再挑戦', () => this.begin()), this.button('間違えた問題を再挑戦', () => this.begin(some(retryCandidates(session))), retryCandidates(session).length === 0));
         panel.append(this.button('結果JSONをコピー', async () => {
             const history = session.history.map((entry) => {
@@ -1130,7 +1176,7 @@ export class QuizApplication {
         const list = element('ol');
         for (const entry of session.history) {
             const item = element('li', '', 'result-item');
-            item.append(element('p', entry.attempt.result));
+            const outcome = element('p', resultLabel(entry.attempt.result, entry.selection), 'result-outcome'); item.append(outcome);
             const loadedForContext = this.state.kind === 'ready' ? this.state.data.packages.find((loaded) => loaded.record.id === entry.question.packageId) : undefined;
             const source = loadedForContext?.record.source ?? document.baseURI;
             const correct = entry.question.options.find((option) => option.id === entry.question.correctOptionId);
@@ -1148,6 +1194,10 @@ export class QuizApplication {
                 const id = entry.selection.optionId;
                 const selected = entry.question.options.find((option) => option.id === id);
                 if (selected) { item.append(element('p', '選んだ解答:')); const root = renderTokens(selected.tokens, selected.row, { ...context, answer: none }); item.append(root); regions.push({ root, source: this.sourceInfo(entry.question, selected.row) }); }
+            }
+            if (entry.selection.kind === 'idk' && entry.selection.nearestOptionId.kind === 'some') {
+                const nearestId = entry.selection.nearestOptionId.value; const nearest = entry.question.options.find(option => option.id === nearestId);
+                if (nearest) { item.append(element('p', '近いと思った選択肢（正誤判定なし）:')); const root = renderTokens(nearest.tokens, nearest.row, { ...context, answer: none }); item.append(root); regions.push({ root, source: this.sourceInfo(entry.question, nearest.row) }); }
             }
             item.append(this.textTools(regions, session.record.id));
             list.append(item);
@@ -1210,11 +1260,13 @@ export class QuizApplication {
             ((event.key === 'Enter' || event.key === ' ') && (event.target instanceof HTMLButtonElement || event.target instanceof HTMLAnchorElement)) ||
             (event.target instanceof HTMLElement && event.target.isContentEditable)) return;
         if (this.state.kind !== 'ready' || this.state.screen.kind !== 'playing') return;
-        const phase = this.state.screen.session.phase;
+        const session = this.state.screen.session;
+        const phase = session.phase;
+        const current = (): boolean => this.state.kind === 'ready' && this.state.screen.kind === 'playing' && this.state.screen.session.record.id === session.record.id && this.state.screen.session.phase === phase;
         if (phase.kind === 'question' && /^[1-4]$/.test(event.key)) {
             const option = phase.question.options.at(Number(event.key) - 1);
-            if (option) { event.preventDefault(); this.run(() => this.select({ kind: 'option', optionId: option.id })); }
-        } else if (phase.kind === 'answered' && (event.key === ' ' || event.key === 'Enter')) { event.preventDefault(); this.run(() => this.advance()); }
+            if (option) { event.preventDefault(); this.run(async () => { if (current()) await this.select({ kind: 'option', optionId: option.id }); }); }
+        } else if (phase.kind === 'answered' && (event.key === ' ' || event.key === 'Enter')) { event.preventDefault(); this.run(async () => { if (current()) await this.advance(); }); }
     }
 
     private download(text: string, name: string): void {

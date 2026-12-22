@@ -83,14 +83,34 @@ async function cacheData(request: Request, response: Response): Promise<void> {
     const directives = response.headers.get('Cache-Control') ?? '';
     if (!response.ok || response.type === 'opaque' || /(?:no-store|private)/iu.test(directives)) return;
     if (!/(?:application\/(?:[^;]+\+)?json|image\/svg\+xml)/iu.test(response.headers.get('Content-Type') ?? '')) return;
-    const body = await response.clone().arrayBuffer();
-    if (body.byteLength > MAX_DATA_BYTES) return;
+    const cachedResponse = response.clone();
+    const body = cachedResponse.clone().body;
+    if (!body) return;
+    const reader = body.getReader();
+    let size = 0;
+    let complete = false;
+    let expired = false;
+    const cancel = (): void => {
+        // teeの他方をページが読み終えるまでcancelのPromiseは未完了になり得る。
+        reader.cancel().catch(() => undefined);
+        cachedResponse.body?.cancel().catch(() => undefined);
+    };
+    const timeout = setTimeout(() => { expired = true; cancel(); }, 8000);
+    try {
+        for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) { complete = true; break; }
+            size += chunk.value.byteLength;
+            if (size > MAX_DATA_BYTES) { cancel(); return; }
+        }
+    } finally { clearTimeout(timeout); if (!complete) cancel(); reader.releaseLock(); }
+    if (!complete || expired) return;
     const cache = await caches.open(dataName);
-    await cache.delete(request); await cache.put(request, response);
+    await cache.delete(request); await cache.put(request, cachedResponse);
     const keys = await cache.keys();
     for (const key of keys.slice(0, Math.max(0, keys.length - MAX_DATA_ENTRIES))) await cache.delete(key);
 }
-async function networkFirst(request: Request): Promise<Response> {
+async function networkFirst(request: Request, background: (task: Promise<void>) => void): Promise<Response> {
     const cache = await caches.open(dataName);
     const controller = new AbortController();
     const timeout = setTimeout(() => { controller.abort(); }, 8000);
@@ -103,10 +123,8 @@ async function networkFirst(request: Request): Promise<Response> {
             if (fallback) return fallback;
         }
         if (response.status === 404 || response.status === 410) await cache.delete(request);
-        try { await cacheData(request, response.clone()); }
-        catch {
-            // quota等の保存失敗でも、正常なネットワーク応答を古い値へ差し替えない。
-        }
+        // 応答本文をページへ直ちに渡し、上限付き保存だけをevent lifetime内で継続する。
+        background(cacheData(request, response).catch(() => undefined));
         return response;
     } catch {
         return await cache.match(request) ?? await findStatic(request) ?? Response.error();
@@ -114,7 +132,7 @@ async function networkFirst(request: Request): Promise<Response> {
         clearTimeout(timeout); request.signal.removeEventListener('abort', abort);
     }
 }
-async function route(request: Request): Promise<Response> {
+async function route(request: Request, background: (task: Promise<void>) => void): Promise<Response> {
     const url = new URL(request.url);
     if (url.origin === scope.origin && url.pathname === new URL(versionUrl).pathname) return fetch(request, { cache: 'no-store' });
     const documentData = /\.(?:json|svg)$/iu.test(url.pathname);
@@ -133,7 +151,7 @@ async function route(request: Request): Promise<Response> {
         if (retained) return retained;
     }
     const data = documentData || (request.destination === '' && !knownAssets.has(url.href));
-    if (data) return networkFirst(request);
+    if (data) return networkFirst(request, background);
     return await findStatic(request) ?? fetch(request);
 }
 self.addEventListener('install', event => { event.waitUntil(install()); });
@@ -144,7 +162,11 @@ self.addEventListener('fetch', event => {
     if (request.method !== 'GET' || (url.protocol !== 'https:' && url.protocol !== 'http:')) return;
     const local = url.origin === scope.origin && url.pathname.startsWith(scope.pathname);
     if (local || request.destination === '' || /\.(?:json|svg)$/iu.test(url.pathname)) {
-        event.respondWith(route(request).catch(() => fetch(request, { cache: 'no-store' })));
+        const pending: Promise<void>[] = [];
+        const response = route(request, task => pending.push(task)).catch(() => fetch(request, { cache: 'no-store' }));
+        event.respondWith(response);
+        // 最初のwaitUntilは同期イベント処理内で登録する。
+        event.waitUntil(response.then(() => Promise.all(pending)).then(() => undefined, () => undefined));
     }
 });
 self.addEventListener('message', event => {
