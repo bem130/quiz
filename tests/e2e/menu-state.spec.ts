@@ -16,6 +16,43 @@ async function open(page: Page): Promise<void> {
     await page.getByLabel('新しいユーザー名', { exact: true }).fill('未確定の名前');
     await page.getByLabel('問題一覧のURL', { exact: true }).fill('https://unfinished.example/entry.json');
 }
+
+test('controlled取込欄は背景再描画で同じ値のcaret・選択方向・focusを保持する', async ({ page }) => {
+    await open(page);
+    await page.locator('summary').filter({ hasText: 'JSONを新規草稿へ取り込む' }).click();
+    for (const label of ['取込先の新規草稿パス', '取り込むv3問題JSON']) {
+        const input = page.getByLabel(label, { exact: true });
+        await input.fill('abcdefg'); await input.focus();
+        await input.evaluate(node => {
+            if (!(node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement)) throw new Error('入力欄なし');
+            node.setSelectionRange(2, 5, 'backward'); node.dataset['oldControlledField'] = '';
+        });
+        const favorite = page.locator('.quiz-card button[data-ui-key=favorite]');
+        const next = await favorite.getAttribute('aria-pressed') === 'true' ? 'false' : 'true';
+        // Background completion must not move focus before the render captures it.
+        await favorite.dispatchEvent('click'); await expect(favorite).toHaveAttribute('aria-pressed', next);
+        await expect(input).not.toHaveAttribute('data-old-controlled-field', '');
+        await expect(input).toHaveValue('abcdefg'); await expect(input).toBeFocused();
+        expect(await input.evaluate(node => node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement ?
+            [node.selectionStart, node.selectionEnd, node.selectionDirection] : [])).toEqual([2, 5, 'backward']);
+    }
+});
+
+test('取込完了後の新しいcontrolled値とcaretを保存前のDOM状態へ巻き戻さない', async ({ page }) => {
+    await open(page);
+    await page.locator('summary').filter({ hasText: 'JSONを新規草稿へ取り込む' }).click();
+    const path = page.getByLabel('取込先の新規草稿パス', { exact: true });
+    const input = page.getByLabel('取り込むv3問題JSON', { exact: true });
+    await path.fill('imports/controlled-caret.json'); await input.fill(quiz);
+    for (const field of [path, input]) await field.evaluate(node => {
+        if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) node.setSelectionRange(2, 5, 'backward');
+    });
+    await page.getByRole('button', { name: '新規草稿として保存', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'imports/controlled-caret.json を新規草稿として保存した。' })).toBeVisible();
+    await expect(input).toHaveValue(''); await expect(path).toHaveValue(/^imports\/quiz-.*\.json$/u);
+    expect(await path.evaluate(node => node instanceof HTMLInputElement ? [node.selectionStart, node.selectionEnd] : [])).not.toEqual([2, 5]);
+    await expect(page.locator('.quiz-card')).toHaveCount(2);
+});
 test('checkboxの更新はDOMを置換せず入力・開閉・独立scroll・focusを保持する', async ({ page }) => {
     await open(page);
     const panels = page.locator('.menu-layout > .panel');

@@ -14,7 +14,7 @@ function key(node: Element): string | null {
 }
 function elements(root: HTMLElement): readonly Element[] { return Array.from(root.querySelectorAll('[data-ui-key], [data-focus-key], [aria-label], details, button')); }
 function field(node: Element): node is Field {
-    return !node.hasAttribute('data-ui-controlled') && (node instanceof HTMLTextAreaElement || (node instanceof HTMLInputElement && !['checkbox', 'radio', 'file', 'button', 'submit'].includes(node.type)));
+    return node instanceof HTMLTextAreaElement || (node instanceof HTMLInputElement && !['checkbox', 'radio', 'file', 'button', 'submit'].includes(node.type));
 }
 export function captureMenuUi(root: HTMLElement): MenuUiState {
     const details = new Map<string, boolean>(); const fields = new Map<string, FieldState>(); const scroll = new Map<string, ScrollState>();
@@ -44,8 +44,10 @@ export function restoreMenuUi(root: HTMLElement, state: MenuUiState): void {
     for (const [id, open] of state.details) { const node = nodes.get(id); if (node instanceof HTMLDetailsElement) node.open = open; }
     for (const [id, saved] of state.fields) {
         const node = nodes.get(id); if (!node || !field(node)) continue;
-        node.value = saved.value;
-        if (saved.selection !== null) node.setSelectionRange(...saved.selection);
+        if (!node.hasAttribute('data-ui-controlled')) node.value = saved.value;
+        // Controlled values come from the application. Restore their caret only
+        // when the freshly rendered value still matches the captured buffer.
+        if (saved.selection !== null && node.value === saved.value) node.setSelectionRange(...saved.selection);
     }
     const focused = state.focus === null ? undefined : nodes.get(state.focus);
     if (focused instanceof HTMLElement && !('disabled' in focused && focused.disabled === true)) focused.focus({ preventScroll: true });
