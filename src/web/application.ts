@@ -15,6 +15,7 @@ import type { AttemptRecord, DraftRecord, PackageRecord, UserRecord } from '../c
 import { openQuizStorage } from './storage/database.ts';
 import type { QuizStorage } from './storage/database.ts';
 import { renderTokens, richText } from './content.ts';
+import { createFigureZoom } from './figure-zoom.ts';
 import { fetchText, resolveHttpUrl } from './network.ts';
 import type { EditorController } from './editor.ts';
 import { importDraft } from './draft-import.ts';
@@ -86,6 +87,7 @@ export class QuizApplication {
     private storage: Option<QuizStorage> = none;
     private editor: Option<EditorController> = none;
     private renderGeneration = 0;
+    private readonly figureZoom = createFigureZoom();
     private loadingGeneration = 0;
     private startGeneration = 0;
     private notice = '';
@@ -540,6 +542,7 @@ export class QuizApplication {
     }
 
     private render(): void {
+        if (this.state.kind !== 'ready') this.figureZoom.reset();
         if (this.resultLookup.kind === 'some') this.resultLookup.value.abort();
         this.resultLookup = none;
         this.message.textContent = this.notice;
@@ -581,6 +584,7 @@ export class QuizApplication {
         this.discardMenuUi = false;
         const focused = document.activeElement instanceof HTMLElement ? document.activeElement.dataset['focusKey'] : '';
         this.renderGeneration += 1;
+        this.figureZoom.reset();
         this.view.replaceChildren();
         switch (state.screen.kind) {
             case 'menu': this.renderMenu(state); break;
@@ -1105,11 +1109,15 @@ export class QuizApplication {
                 const title = element('h2'); title.append(richText(phase.question.title));
                 body.append(element('p', stageLabel(phase.stage), 'stage-label'), title);
                 const context = this.context(session, this.renderGeneration, phase.kind === 'answered');
-                const stem = element('div', '', 'question-text'); stem.append(renderTokens(phase.question.pattern.tokens, phase.question.row, context)); body.append(stem);
+                const stemControls = element('div', '', 'figure-zoom-controls');
+                const stem = element('div', '', 'question-text'); stem.append(renderTokens(phase.question.pattern.tokens, phase.question.row,
+                    { ...context, onGraphic: svg => this.figureZoom.attach(svg, stemControls, '問題文の図') })); body.append(stem, stemControls);
                 const regions: SourceRegion[] = [{ root: stem, source: this.sourceInfo(phase.question, phase.question.row) }];
                 const selectedId = phase.kind === 'answered' ? this.answeredSelection(session, phase.question.id) : undefined;
                 const choices = element('div', '', 'choices');
                 for (const [index, option] of phase.question.options.entries()) {
+                    const item = element('div', '', 'choice-item');
+                    const graphicControls = element('div', '', 'figure-zoom-controls');
                     const choice = this.button('', async () => {
                         if (!currentPhase()) return;
                         if (phase.kind === 'answered' && option.isCorrect) await this.advance();
@@ -1117,7 +1125,8 @@ export class QuizApplication {
                         else await this.select({ kind: 'option', optionId: option.id });
                     }, phase.kind === 'saving');
                     const content = element('span', '', 'choice-content');
-                    content.append(element('span', `${index + 1}. `), renderTokens(option.tokens, option.row, { ...context, answer: none }));
+                    content.append(element('span', `${index + 1}. `), renderTokens(option.tokens, option.row,
+                        { ...context, answer: none, onGraphic: svg => this.figureZoom.attach(svg, graphicControls, `選択肢${index + 1}の図`) }));
                     choice.append(content);
                     regions.push({ root: choice, source: this.sourceInfo(phase.question, option.row) });
                     choice.className = 'choice';
@@ -1134,13 +1143,14 @@ export class QuizApplication {
                             const preview = element('span', '', `option-preview ${option.isCorrect ? 'correct' : selectedId === option.id ? 'selected' : 'other'}`);
                             preview.append(element('span', option.isCorrect ? '正答' : selectedId === option.id ? 'あなたの解答' : 'この選択肢', 'option-preview-label'));
                             const previewBody = element('span', '', 'option-preview-body');
-                            previewBody.append(renderTokens(phase.question.pattern.tokens, option.row, { ...context, answer: some({ tokens: option.tokens, row: option.row }) }));
+                            previewBody.append(renderTokens(phase.question.pattern.tokens, option.row,
+                                { ...context, answer: some({ tokens: option.tokens, row: option.row }), onGraphic: svg => this.figureZoom.attach(svg, graphicControls, `選択肢${index + 1}の解説図`) }));
                             preview.append(previewBody);
                             choice.append(preview);
                             regions.push({ root: preview, source: this.sourceInfo(phase.question, option.row) });
                         }
                     }
-                    choices.append(choice);
+                    item.append(choice, graphicControls); choices.append(item);
                 }
                 body.append(choices);
                 if (phase.kind === 'question') {
@@ -1372,6 +1382,7 @@ export class QuizApplication {
     }
 
     private keyboard(event: KeyboardEvent): void {
+        if (this.figureZoom.isOpen()) return;
         if (event.isComposing || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement ||
             ((event.key === 'Enter' || event.key === ' ') && (event.target instanceof HTMLButtonElement || event.target instanceof HTMLAnchorElement)) ||
             (event.target instanceof HTMLElement && event.target.isContentEditable)) return;

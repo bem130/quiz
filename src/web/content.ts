@@ -16,6 +16,7 @@ export type RenderContext = Readonly<{
     answer: Option<Readonly<{ tokens: readonly Token[]; row: Row }>>;
     isCurrent: () => boolean;
     assets?: Pick<QuizStorage, 'getAsset' | 'saveAsset'>;
+    onGraphic?: (svg: SVGSVGElement) => void;
 }>;
 const DEFAULT_ROW: Row = { id: 'display', conceptId: none, fields: {} };
 
@@ -108,6 +109,7 @@ function svgMarkup(target: HTMLElement, source: string, alt: string, context: Re
     }
     target.replaceChildren(parsed.value);
     target.classList.add('diagram');
+    context.onGraphic?.(parsed.value);
 }
 async function renderSmiles(target: HTMLElement, smiles: string, context: RenderContext, token: SmilesToken): Promise<void> {
     try {
@@ -131,7 +133,7 @@ async function renderFileSvg(target: HTMLElement, src: string, alt: string, cont
             const parsed = sanitizeSvg(stored.value.value.text, alt, context.palette);
             if (parsed.ok) {
                 cached = true;
-                if (context.isCurrent() && target.isConnected) target.replaceChildren(parsed.value);
+                if (context.isCurrent() && target.isConnected) { target.replaceChildren(parsed.value); context.onGraphic?.(parsed.value); }
             }
         }
     }
@@ -146,7 +148,7 @@ async function renderFileSvg(target: HTMLElement, src: string, alt: string, cont
         if (!cached && context.isCurrent() && target.isConnected) graphicFailure(target, label, parsed.error.detail);
         return;
     }
-    if (context.isCurrent() && target.isConnected) target.replaceChildren(parsed.value);
+    if (context.isCurrent() && target.isConnected) { target.replaceChildren(parsed.value); context.onGraphic?.(parsed.value); }
     if (!context.isCurrent() || !target.isConnected) return;
     if (context.assets) {
         const saved = await context.assets.saveAsset({ id: url.value, text: fetched.value.text, updatedAt: requestedAt });
