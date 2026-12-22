@@ -116,7 +116,15 @@ summary { cursor: pointer; min-height: 44px; }
 .option-preview.selected { border-color: var(--warning); }
 .option-preview.selected .option-preview-label { color: var(--warning); }
 .option-preview-body { display: block; }
-@media (max-aspect-ratio: 1/1) { .quiz-panel { flex-direction: column; } .session-side { border-left: none; border-top: 1px solid var(--border); padding-left: 0; padding-top: .5rem; flex: 0 1 auto; max-height: 45%; } .side-section { flex: 0 1 auto; max-height: 22dvh; } .side-section.collapsed { flex: 0 0 auto; } }
+/* 縦持ちでは長い選択肢と解説を同じパネルでスクロールして読む。 */
+@media (max-aspect-ratio: 1/1) {
+    .quiz-panel { flex-direction: column; }
+    .session-side { border-left: none; border-top: 1px solid var(--border); padding-left: 0; padding-top: .5rem; flex: 0 0 auto; }
+    .side-section { flex: 0 0 auto; }
+    .side-section-body { flex: 0 0 auto; overflow: visible; }
+    /* 展開した誤答履歴だけ高さを制限する。 */
+    .mistake-list { flex: 0 0 auto; max-height: 40dvh; overflow-y: auto; }
+}
 .editor-layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 1rem; }
 .editor-layout > *, .editor-main > * { min-width: 0; }
 .editor-main { display: grid; gap: 1rem; }
