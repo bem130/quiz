@@ -1,3 +1,6 @@
+import { none, some } from './result.ts';
+import type { Option } from './result.ts';
+
 /** 乱数状態は呼び出し側が所有し、時刻やグローバル乱数を参照しない。 */
 export type RandomState = number;
 export type RandomDraw = Readonly<{ state: RandomState; value: number }>;
@@ -15,6 +18,21 @@ export function seedRandom(seed: string): RandomState {
 export function drawRandom(state: RandomState): RandomDraw {
     const next = (Math.imul(1664525, state) + 1013904223) >>> 0;
     return { state: next, value: next / 4294967296 };
+}
+
+/** shuffleの先頭と最終状態だけを返す。同じn回の乱数を消費し、配列を生成しない。 */
+export function shuffledFirst<T>(items: ReadonlyArray<T>, initial: RandomState): Readonly<{ item: Option<T>; state: RandomState }> {
+    let state = initial;
+    let first: Option<T> = none;
+    let length = 0;
+    for (const item of items) {
+        const drawn = drawRandom(state);
+        state = drawn.state;
+        length += 1;
+        // Inside-out shuffleの先頭は、新しい要素の挿入先が0のときだけ変わる。
+        if (Math.floor(drawn.value * length) === 0) first = some(item);
+    }
+    return { item: first, state };
 }
 
 /** Inside-out Fisher–Yatesで不変入力を並べ替える。時間O(n)、空間O(n)。 */

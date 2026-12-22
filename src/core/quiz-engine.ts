@@ -5,7 +5,7 @@ import { getRowValue as fieldValue } from './model.ts';
 import type { HideToken, Pattern, QuizFile, Row, RowValue, Token } from './model.ts';
 import type { Option } from './result.ts';
 import { none, some } from './result.ts';
-import { drawRandom, shuffle } from './random.ts';
+import { drawRandom, shuffle, shuffledFirst } from './random.ts';
 import type { RandomState } from './random.ts';
 
 export type AnswerVariant = Readonly<{
@@ -272,9 +272,9 @@ export function generateQuestion(
             row: candidate.row, pattern: candidate.pattern, options: options.items, correctOptionId: answer.id
         }, random: options.state });
     }
-    const answers = shuffle(candidate.answers, initial);
-    const answer = answers.items.at(0);
-    if (answer === undefined) return { kind: 'none' };
+    const answers = shuffledFirst(candidate.answers, initial);
+    if (answers.item.kind === 'none') return { kind: 'none' };
+    const answer = answers.item.value;
     let random = answers.state;
     const picked: AnswerVariant[] = [];
     const usedText = new Set<string>();
@@ -283,10 +283,10 @@ export function generateQuestion(
     const remaining = (): readonly AnswerVariant[] => pool.filter((option) =>
         !usedText.has(option.comparisonKey) && !usedRows.has(option.rowId));
     const take = (pool: readonly AnswerVariant[]): void => {
-        const ordered = shuffle(pool, random);
+        const ordered = shuffledFirst(pool, random);
         random = ordered.state;
-        const option = ordered.items.at(0);
-        if (option !== undefined) {
+        if (ordered.item.kind === 'some') {
+            const option = ordered.item.value;
             picked.push(option); usedText.add(option.comparisonKey); usedRows.add(option.rowId);
         }
     };
@@ -303,7 +303,11 @@ export function generateQuestion(
     }
     const novel = remaining().filter((option) => !strategy.recentConceptIds.includes(option.conceptId));
     take(novel.length > 0 ? novel : remaining());
-    while (picked.length < 3 && remaining().length > 0) take(remaining());
+    while (picked.length < 3) {
+        const available = remaining();
+        if (available.length === 0) break;
+        take(available);
+    }
     if (picked.length === 0) return { kind: 'none' };
     const options = shuffle([
         { ...answer, isCorrect: true }, ...picked.map((option) => ({ ...option, isCorrect: false }))

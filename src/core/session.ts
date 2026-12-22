@@ -1,7 +1,7 @@
 import type { SessionId, UserId } from './identity.ts';
 import { generateQuestion } from './quiz-engine.ts';
 import type { ConfusionPair, Question, QuestionCandidate, QuestionOption } from './quiz-engine.ts';
-import { drawRandom, seedRandom, shuffle } from './random.ts';
+import { drawRandom, seedRandom, shuffledFirst } from './random.ts';
 import type { RandomState } from './random.ts';
 import type { AnswerResult, AttemptRecord, CommitAnswer, Completion, ConceptStatDelta, ConceptStatsRecord, ScheduleRecord, SessionRecord, SessionSummary } from './records.ts';
 export type { Completion } from './records.ts';
@@ -125,7 +125,7 @@ export function nextQuestion(state: SessionState, now: number): Result<SessionSt
     if (completion.kind === 'questions' && state.attempts.length >= completion.count) return ok(finish(state, now, 'target'));
     if (completion.kind === 'time' && now >= state.record.startedAt + completion.durationMs) return ok(finish(state, now, 'time'));
     const schedulesByQuestion = new Map<string, ScheduleRecord>();
-    for (const entry of state.schedules) {
+    for (const entry of state.config.mode === 'study' && !state.config.retry ? state.schedules : []) {
         const id = entry.questionId;
         if (!schedulesByQuestion.has(id)) schedulesByQuestion.set(id, entry);
     }
@@ -134,8 +134,6 @@ export function nextQuestion(state: SessionState, now: number): Result<SessionSt
         return entry === undefined ? none : some(entry);
     };
     const seen = new Set(state.seenQuestionIds);
-    const candidateIds = new Set<string>(state.config.candidates.map((candidate) => candidate.id));
-    const unseenConcepts = new Set<string>(state.config.candidates.filter((candidate) => !seen.has(candidate.id)).map((candidate) => candidate.conceptId));
     let candidates: readonly QuestionCandidate[] = [];
     let stage: QuestionStage = state.config.mode === 'test' ? 'test' : 'new';
     let repairPair: Option<ConfusionPair> = none;
@@ -146,6 +144,7 @@ export function nextQuestion(state: SessionState, now: number): Result<SessionSt
         candidates = state.config.candidates.filter((candidate) => !seen.has(candidate.id));
         stage = 'retry';
     } else {
+        const candidateIds = new Set<string>(state.config.candidates.map((candidate) => candidate.id));
         const due = state.config.candidates.filter((candidate) => {
             const entry = scheduleFor(candidate);
             return entry.kind === 'some' && entry.value.state !== 'NEW' && entry.value.dueAt <= now;
@@ -162,6 +161,7 @@ export function nextQuestion(state: SessionState, now: number): Result<SessionSt
         } else if (urgent.length > 0) {
             candidates = urgent;
         } else {
+            const unseenConcepts = new Set<string>(state.config.candidates.filter((candidate) => !seen.has(candidate.id)).map((candidate) => candidate.conceptId));
             const fresh = state.config.candidates.filter((candidate) => {
                 const entry = scheduleFor(candidate);
                 return !seen.has(candidate.id) &&
@@ -199,9 +199,9 @@ export function nextQuestion(state: SessionState, now: number): Result<SessionSt
         return future === undefined ? ok(finish(state, now, 'exhausted')) :
             ok({ ...state, clockAt: now, phase: { kind: 'waiting', dueAt: future.dueAt } });
     }
-    const ordered = shuffle(candidates, state.random);
-    const candidate = ordered.items.at(0);
-    if (candidate === undefined) return ok(finish(state, now, 'exhausted'));
+    const ordered = shuffledFirst(candidates, state.random);
+    if (ordered.item.kind === 'none') return ok(finish(state, now, 'exhausted'));
+    const candidate = ordered.item.value;
     if (stage !== 'test' && stage !== 'repair' && stage !== 'retry') {
         const schedule = scheduleFor(candidate);
         stage = schedule.kind === 'some' ? dueStage(schedule.value) : 'new';

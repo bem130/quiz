@@ -18,7 +18,11 @@ concurrency:
 jobs:
   build:
     if: github.ref == 'refs/heads/main' && inputs.confirm_publish == 'publish'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    container:
+      # Playwright v1.65.0-noble。package-lock.json と check.yml に合わせて更新する。
+      image: mcr.microsoft.com/playwright@sha256:9beb546099e11f52d62e505537914870e01a67e0e6b00ae41da4775324e73dbe
+      options: --user 1001 --shm-size=1g
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -34,8 +38,6 @@ jobs:
         run: npm ci
       - name: Typecheck, lint, test and build
         run: npm run check
-      - name: Install test browsers
-        run: npx playwright install --with-deps chromium firefox webkit
       - name: Browser acceptance tests
         run: npm run test:e2e
       - name: Production PWA acceptance tests
