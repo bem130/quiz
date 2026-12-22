@@ -1,15 +1,104 @@
 import { expect, test } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
-declare global { interface Window { touchTest: { now: number; oldChoice: HTMLElement | null; oldNext: HTMLElement | null } } }
+declare global { interface Window { touchTest: {
+    now: number; oldChoice: HTMLElement | null; oldNext: HTMLElement | null;
+    holdRefresh: boolean; refreshWaiting: boolean; releaseRefresh: () => void;
+} } }
 test.use({ hasTouch: true });
 const quiz = JSON.stringify({ version: 3, title: '連打検証', description: '同じ選択肢位置を再利用する3問',
     table: ['A', 'B', 'C'].map(id => ({ id, term: id })), patterns: [{ id: 'p', tokens: ['問題', { type: 'key', field: 'term' },
         { type: 'hide', id: 'h', value: [{ type: 'key', field: 'term' }], answer: { mode: 'choice_from_entities' } }] }] });
 test.beforeEach(async ({ page }) => {
     // 閾値境界を待機時間やCI速度に依存させない。Date/IDB/timer/RAFは実物を使う。
-    await page.addInitScript(() => { window.touchTest = { now: 0, oldChoice: null, oldNext: null }; Object.defineProperty(performance, 'now', { value: () => window.touchTest.now }); });
+    await page.addInitScript(() => { window.touchTest = { now: 0, oldChoice: null, oldNext: null,
+        holdRefresh: false, refreshWaiting: false, releaseRefresh: () => {} }; Object.defineProperty(performance, 'now', { value: () => window.touchTest.now }); });
     await page.route('**/quiz/entry.json', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ version: 3, files: ['./touch.json'] }) }));
     await page.route('**/quiz/touch.json', route => route.fulfill({ contentType: 'application/json', body: quiz }));
+});
+
+async function pendingDeletion(page: Page, caption = '削除対象'): Promise<Locator> {
+    // IDB transactionは実物のまま完了させ、一覧取得の返却だけを制御する。
+    await page.route('**/src/web/storage/database.ts*', async route => {
+        const response = await route.fetch();
+        await route.fulfill({ response, body: `${await response.text()}\n
+const originalPackages = QuizStorage.prototype.listPackages;
+QuizStorage.prototype.listPackages = async function(...args) {
+    const result = await originalPackages.apply(this, args);
+    if (window.touchTest.holdRefresh) {
+        window.touchTest.holdRefresh = false; window.touchTest.refreshWaiting = true;
+        await new Promise(resolve => { window.touchTest.releaseRefresh = resolve; });
+    }
+    return result;
+};\n` });
+    });
+    await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, files: ['./touch.json', './other.json'] } }));
+    await page.route('**/quiz/other.json', route => route.fulfill({ contentType: 'application/json', body: quiz.replace('連打検証', '削除対象') }));
+    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.locator('.quiz-card')).toHaveCount(2);
+    page.on('dialog', dialog => dialog.accept());
+    await page.evaluate(() => { window.touchTest.holdRefresh = true; });
+    await page.locator('.quiz-card').filter({ hasText: caption }).getByRole('button', { name: 'この題庫を削除', exact: true }).click();
+    await page.waitForFunction(() => window.touchTest.refreshWaiting);
+    return page.locator('.quiz-card').filter({ hasText: '連打検証' }).getByRole('checkbox');
+}
+
+test('tap直後のSpace長押し中に非同期一覧更新が完了してもnative checkboxを1回切り替える', async ({ page }) => {
+    const checkbox = await pendingDeletion(page);
+    await checkbox.locator('..').tap(); await expect(checkbox).not.toBeChecked();
+    await checkbox.focus(); await page.keyboard.down('Space'); await page.keyboard.down('Space');
+    await checkbox.evaluate(node => { if (node instanceof HTMLElement) window.touchTest.oldChoice = node; });
+    await page.evaluate(() => window.touchTest.releaseRefresh());
+    await expect(page.getByRole('status')).toContainText('題庫を削除した');
+    // 保存・state更新は完了しても、押しているnative要素はkeyupまで交換しない。
+    expect(await checkbox.evaluate(node => node === window.touchTest.oldChoice)).toBe(true);
+    await page.keyboard.up('Space');
+    await expect(checkbox).toBeChecked(); await expect(page.locator('.quiz-card')).toHaveCount(1);
+    // Keyboardによってtouchの期限をリセットしない。
+    await touch(checkbox.locator('..')); await expect(checkbox).toBeChecked();
+    await page.evaluate(() => { window.touchTest.now = 250; });
+    await touch(checkbox.locator('..')); await expect(checkbox).not.toBeChecked();
+});
+
+test('Space保留中に対象題庫自体が削除されても古いpatternを共有範囲へ戻さない', async ({ page }) => {
+    const checkbox = await pendingDeletion(page, '連打検証');
+    await checkbox.locator('..').tap(); await checkbox.focus(); await page.keyboard.down('Space');
+    await page.evaluate(() => window.touchTest.releaseRefresh()); await expect(page.getByRole('status')).toContainText('題庫を削除した');
+    await page.keyboard.up('Space'); await expect(page.locator('.quiz-card')).toHaveCount(1);
+    const current = await page.locator('input[data-pattern-id]:checked').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-pattern-id')));
+    await page.getByRole('button', { name: '共有URL・QRを表示', exact: true }).click();
+    const url = new URL(await page.getByLabel('共有URL', { exact: true }).inputValue());
+    const scope: unknown = JSON.parse(url.searchParams.get('scope') ?? 'null');
+    expect(scope).toEqual(current);
+});
+
+test('Space保留中に別buttonを押すと失効した旧削除callbackを実行しない', async ({ page }) => {
+    let dialogs = 0; page.on('dialog', () => { dialogs += 1; });
+    const checkbox = await pendingDeletion(page);
+    await checkbox.locator('..').tap(); await checkbox.focus(); await page.keyboard.down('Space');
+    await page.evaluate(() => window.touchTest.releaseRefresh()); await expect(page.getByRole('status')).toContainText('題庫を削除した');
+    await page.locator('.quiz-card').filter({ hasText: '削除対象' }).getByRole('button', { name: 'この題庫を削除', exact: true }).click();
+    await expect(page.locator('.quiz-card')).toHaveCount(1); expect(dialogs).toBe(1);
+    await page.keyboard.up('Space'); await checkbox.focus(); await page.keyboard.press('Space');
+    await expect(checkbox).toBeChecked();
+});
+
+for (const signal of ['blur', 'hidden'] as const) test(`Space中の${signal}は再描画の保留を解除し、次のkeyboard操作を妨げない`, async ({ page }) => {
+    const checkbox = await pendingDeletion(page);
+    await checkbox.locator('..').tap(); await checkbox.focus(); await page.keyboard.down('Space');
+    await page.evaluate(() => window.touchTest.releaseRefresh());
+    await expect(page.getByRole('status')).toContainText('題庫を削除した');
+    await page.evaluate(signal => {
+        if (signal === 'blur') window.dispatchEvent(new Event('blur'));
+        else { Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); }
+    }, signal);
+    await expect(page.locator('.quiz-card')).toHaveCount(1);
+    if (signal === 'hidden') await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' }); document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.keyboard.up('Space');
+    const checked = await checkbox.isChecked();
+    await checkbox.focus(); await page.keyboard.press('Space');
+    await expect(checkbox).toBeChecked({ checked: !checked });
 });
 async function count(page: Page): Promise<number> {
     return page.evaluate(() => new Promise<number>((resolve, reject) => {
