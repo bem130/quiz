@@ -20,6 +20,7 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
         await page.goto('./');
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         expect(await page.evaluate(() => matchMedia('(any-pointer: coarse)').matches)).toBe(true);
+        let lastTap = -Infinity;
         for (const viewport of [{ width: 320, height: 700 }, { width: 844, height: 390 }]) {
             await page.setViewportSize(viewport);
             for (const scale of [50, 100, 170]) {
@@ -28,7 +29,10 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
                 const row = page.locator('.pattern-choice').first();
                 await area(row, 44);
                 const checkbox = row.locator('input'); const checked = await checkbox.isChecked();
-                await row.tap(); await expect(checkbox).toBeChecked({ checked: !checked });
+                // 別々の設定を試すタップを連打として送らない。境界値はtouch-activation.specで検査する。
+                if (Number.isFinite(lastTap)) await page.waitForFunction(previous => performance.now() - previous >= 250, lastTap);
+                await row.tap(); lastTap = await page.evaluate(() => performance.now());
+                await expect(checkbox).toBeChecked({ checked: !checked });
                 // Keyboard activation still reaches the same native checkbox.
                 await checkbox.focus(); await page.keyboard.press('Space');
                 await expect(checkbox).toBeChecked({ checked });
@@ -46,7 +50,8 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
     });
 
     test('小さい倍率でも草稿ツリーと短いボタンを押せて編集値を保存する', async ({ page }) => {
-        await page.goto('./'); await openSettings(page);
+        await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+        await openSettings(page);
         await page.getByRole('button', { name: 'UIスケール 50%', exact: true }).click();
         await page.getByRole('button', { name: '草稿を編集', exact: true }).click();
         const path = page.getByLabel('草稿のパス', { exact: true });
@@ -58,8 +63,12 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
         await source.fill('{"title":"編集中の文字"}');
         const first = page.getByRole('button', { name: 'a.json', exact: true });
         await area(first, 44); await first.tap();
+        // 編集内容の保存とファイルの切替が完了するまでtreeのキー操作は無効。
+        await expect(first).toHaveAttribute('aria-current', 'true');
+        await expect(path).toHaveValue('a.json'); await expect(source).toBeEditable();
         const second = page.getByRole('button', { name: 'b.json', exact: true });
         await second.focus(); await page.keyboard.press('Enter');
+        await expect(second).toHaveAttribute('aria-current', 'true');
         await expect(source).toHaveValue('{"title":"編集中の文字"}');
         for (const name of ['開く', '移動', '削除']) await area(page.getByRole('button', { name, exact: true }), 44);
     });
