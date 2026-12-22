@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import type { Page } from '@playwright/test';
+import type { Locator } from '@playwright/test';
 
 function definition(): string {
     const table = Array.from({ length: 4 }, (_, index) => ({ id: `row${index}`, figure: { type: 'svg',
@@ -9,14 +9,17 @@ function definition(): string {
             tips: [{ id: 'explanation', tokens: ['解説先頭 ', '構造式を識別するための説明。'.repeat(40), ' 解説末尾'] }] }] });
 }
 
-async function hitVisible(page: Page, selector: string): Promise<void> {
-    const target = page.locator(selector);
+async function hitLastLine(target: Locator): Promise<void> {
+    await target.evaluate(async () => { await document.fonts.ready; });
     await target.scrollIntoViewIfNeeded();
-    expect(await target.evaluate(node => {
-        const rect = node.getBoundingClientRect();
-        const x = Math.min(innerWidth - 1, Math.max(0, rect.left + rect.width / 2));
-        const y = Math.min(innerHeight - 1, Math.max(0, rect.top + Math.min(rect.height / 2, 5)));
-        const hit = document.elementFromPoint(x, y);
+    // 複数行のインライン要素全体を囲む矩形には、折り返し前後の空白も含まれる。
+    // 最後の行で実際に文字が描画された矩形を使い、隠れていないことを確かめる。
+    await expect.poll(() => target.evaluate(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rect = [...range.getClientRects()].filter(box => box.width > 0 && box.height > 0).at(-1);
+        if (!rect) return false;
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
         return hit !== null && (node === hit || node.contains(hit));
     })).toBe(true);
 }
@@ -45,7 +48,7 @@ for (const config of [{ width: 320, height: 568, scale: 100 }, { width: 320, hei
         // 最後のtokenだけを辿り、外側をscrollして末尾が実際に見えることを調べる。
         const last = body.locator(':scope > .token-content > .rich-text').last();
         await expect(last).toContainText('解説末尾');
-        await hitVisible(page, '.explanation-section .side-section-body > .token-content > .rich-text:last-child');
+        await hitLastLine(last);
         expect(await body.evaluate(node => node.scrollHeight - node.clientHeight)).toBeLessThanOrEqual(1);
         await page.getByRole('button', { name: '開く', exact: true }).click();
         const history = page.locator('.mistake-list');
