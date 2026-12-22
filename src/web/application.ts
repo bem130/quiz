@@ -29,6 +29,7 @@ import { clearAppCache } from './cache-reset.ts';
 import { captureMenuUi, restoreMenuUi } from './menu-ui-state.ts';
 import { checkpointMenuReload, clearMenuReload, menuReloadSelection, readMenuReload, restoreMenuReload } from './menu-reload.ts';
 import { installTouchActivationGuard } from './touch-activation.ts';
+import { createMenuPatternIndex } from './menu-pattern-index.ts';
 import { finishReasonLabel, resultLabel } from './result-labels.ts';
 import { buildCompactResult, formatCompactResult } from '../core/compact-result.ts';
 import type { CompactSourceInput } from '../core/compact-result.ts';
@@ -121,6 +122,7 @@ export class QuizApplication {
     private menuSelectionChanged = false;
     private menuReloadCleanup: (() => void) | null = null;
     private menuPatternCounts = new Map<string, number>();
+    private readonly menuPatternIndex = createMenuPatternIndex();
     private readonly resultProvenance = createResultProvenanceResolver();
     private resultLookup: Option<AbortController> = none;
     private resultListCleanup: (() => void) | null = null;
@@ -656,7 +658,7 @@ export class QuizApplication {
         if (this.state.kind !== 'ready') return location.href;
         const published = this.published.kind === 'some' ? {
             pages: this.published.value,
-            packages: this.state.data.packages.map(item => ({ source: item.record.source, patternIds: item.prepared.candidates.map(candidate => candidate.patternId) }))
+            packages: this.state.data.packages.map(item => ({ source: item.record.source, patternIds: this.menuPatternIndex.get(item.prepared).ids }))
         } : undefined;
         return shareUrl(location.href, selected, this.state.data.entries, published);
     }
@@ -733,7 +735,7 @@ export class QuizApplication {
         };
         const selectPackage = (loaded: LoadedPackage): void => {
             if (this.state.kind !== 'ready') return;
-            this.setMenuSelection(loaded.prepared.candidates.map((candidate) => candidate.patternId));
+            this.setMenuSelection(this.menuPatternIndex.get(loaded.prepared).ids);
             this.inform(`「${plainText(loaded.quiz.title)}」を選択した。`);
         };
         const packageEntry = (loaded: LoadedPackage, meta: string): HTMLButtonElement =>
@@ -790,19 +792,28 @@ export class QuizApplication {
         const layout = element('main', '', 'menu-layout');
         layout.dataset['uiKey'] = 'menu-layout'; layout.dataset['menuScroll'] = '';
         this.menuPatternCounts = new Map();
-        for (const loaded of state.data.packages) for (const candidate of loaded.prepared.candidates) this.menuPatternCounts.set(candidate.patternId, (this.menuPatternCounts.get(candidate.patternId) ?? 0) + 1);
+        for (const loaded of state.data.packages) for (const group of this.menuPatternIndex.get(loaded.prepared).patterns.values()) this.menuPatternCounts.set(group.id, (this.menuPatternCounts.get(group.id) ?? 0) + group.count);
+        const selectedPatterns = new Set(state.selected);
         const scope = element('section', '', 'panel'); scope.append(element('h2', '出題範囲')); scope.tabIndex = -1; scope.setAttribute('aria-label', '出題範囲');
         scope.dataset['uiKey'] = 'menu-scope'; scope.dataset['menuScroll'] = '';
         if (this.sharedInputError.kind === 'some') { const notice = element('p', this.sharedInputError.value, 'warning'); notice.setAttribute('role', 'alert'); scope.append(notice); }
         scope.append(this.button('すべて選択', () => {
-            if (this.state.kind === 'ready') this.setMenuSelection(this.state.data.packages.flatMap((item) => item.prepared.candidates.map((candidate) => candidate.patternId)));
+            if (this.state.kind === 'ready') this.setMenuSelection(this.state.data.packages.flatMap((item) => this.menuPatternIndex.get(item.prepared).ids));
         }, this.busy));
         scope.append(this.button('選択を解除', () => this.setMenuSelection([]), this.busy));
-        const folders = new Map<string, PatternId[]>();
-        for (const loaded of state.data.packages) for (const folder of folderKeys(loaded.record.source)) folders.set(folder, [...new Set([...(folders.get(folder) ?? []), ...loaded.prepared.candidates.map((candidate) => candidate.patternId)])]);
+        const folders = new Map<string, Set<PatternId>>();
+        for (const loaded of state.data.packages) {
+            const ids = this.menuPatternIndex.get(loaded.prepared).ids;
+            for (const folder of folderKeys(loaded.record.source)) {
+                const members = folders.get(folder) ?? new Set<PatternId>();
+                for (const id of ids) members.add(id);
+                folders.set(folder, members);
+            }
+        }
         if (folders.size) {
             const groups = element('details'); groups.append(element('summary', 'フォルダから範囲を選択'));
-            for (const [folder, ids] of folders) {
+            for (const [folder, members] of folders) {
+                const ids = [...members];
                 const item = element('p', folder);
                 item.append(this.button('このフォルダを選択', () => this.setMenuSelection(ids), this.busy), this.button('このフォルダを共有', () => this.showShare(ids), this.busy || ids.length === 0)); groups.append(item);
             }
@@ -814,7 +825,7 @@ export class QuizApplication {
             const legend = element('legend'); legend.append(richText(loaded.quiz.title)); card.append(legend);
             const description = element('p'); description.append(richText(loaded.quiz.description)); card.append(description);
             card.append(element('small', `${loaded.prepared.capacity}問 / ${loaded.record.source}`));
-            card.append(this.button('この題庫を選択', () => this.setMenuSelection(loaded.prepared.candidates.map(candidate => candidate.patternId)), this.busy));
+            card.append(this.button('この題庫を選択', () => this.setMenuSelection(this.menuPatternIndex.get(loaded.prepared).ids), this.busy));
             const favorite = state.data.favorites.includes(loaded.record.id);
             const star = this.button(favorite ? '★ お気に入り解除' : '☆ お気に入り', async () => {
                 if (this.state.kind !== 'ready') return;
@@ -849,17 +860,17 @@ export class QuizApplication {
                 await this.refreshData(); this.inform('題庫を削除した。');
             }, this.busy));
             for (const pattern of loaded.quiz.patterns) {
-                const candidates = loaded.prepared.candidates.filter((candidate) => candidate.pattern.id === pattern.id);
-                const identity = candidates.at(0)?.patternId;
+                const group = this.menuPatternIndex.get(loaded.prepared).patterns.get(pattern.id);
+                const identity = group?.id;
                 const label = element('label', '', 'pattern-choice');
-                const input = element('input'); input.type = 'checkbox'; input.checked = identity !== undefined && state.selected.includes(identity); input.disabled = this.busy || !identity;
+                const input = element('input'); input.type = 'checkbox'; input.checked = identity !== undefined && selectedPatterns.has(identity); input.disabled = this.busy || !identity;
                 input.dataset['focusKey'] = `${loaded.record.id}:${pattern.id}`;
                 if (identity !== undefined) input.dataset['patternId'] = identity;
                 input.addEventListener('change', () => {
                     if (this.state.kind !== 'ready' || !identity) return;
                     this.setMenuSelection(input.checked ? [...this.state.selected, identity] : this.state.selected.filter(id => id !== identity));
                 });
-                label.append(input, richText(pattern.label), element('span', ` ${candidates.length}問`)); card.append(label);
+                label.append(input, richText(pattern.label), element('span', ` ${group?.count ?? 0}問`)); card.append(label);
             }
             if (loaded.prepared.unavailable.length) card.append(element('p', `${loaded.prepared.unavailable.length}件は正答または誤選択肢が不足している。`, 'warning'));
             scope.append(card);
@@ -898,7 +909,7 @@ export class QuizApplication {
         const selects = element('div', '', 'settings-selects'); selects.append(mode, completion);
         form.append(selects, element('label', '問題数'), count, element('label', '制限時間（分）'), minutes);
         controls.append(form);
-        const capacity = state.data.packages.flatMap((item) => item.prepared.candidates).filter((candidate) => state.selected.includes(candidate.patternId)).length;
+        let capacity = 0; for (const id of selectedPatterns) capacity += this.menuPatternCounts.get(id) ?? 0;
         const capacityLabel = element('p', `選択範囲: ${capacity}問`); capacityLabel.dataset['menuCapacity'] = ''; controls.append(capacityLabel);
         controls.append(this.button('クイズを開始', async () => {
             if (this.state.kind !== 'ready') return;
