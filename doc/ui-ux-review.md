@@ -59,3 +59,15 @@ SVGはsource／paletteの厳密一致、64件・source/key100万UTF-16単位・1
 最初の公開入力は約14.1MBで、RDKit WASM約7.39MB、Monaco本体約3.92MBを含む。コードの必要時読込は初回entryの解析負荷を減らすが、全資産をofflineへ準備する契約ではそれらも取得する。初回entryの削減とoffline転送総量の削減を同一視しない。
 
 測定JSON・画像・途中失敗は`tmp/`へ保存し、共有可能な正本は各issue／PR／CI／Pages runとする。変更後は必須検査と公開版で確認する。実機touch、OS IME、画面キーボード、読み上げ、120Hzは別証拠として [#72](https://github.com/bem130/quiz/issues/72) で追跡する。WebKitの特定profileでの初回install不成立 [#89](https://github.com/bem130/quiz/issues/89) は成功profileの結果で閉じない。
+
+## 縦持ちの解説の表示領域
+
+`1a63a27`を基準に、320×568、UIスケール170%（内部のtext-scaleは1.02）、800×400のSVGを含む4択と長い解説で追加確認した。Chromium・Firefox・WebKitとも、回答後の解説本文が高さ0px、scrollHeight約775pxとなった。問題パネルと解説を最下端までscrollしても本文は見えない。主領域の`min-height: min-content`と、縦配置の補助領域のflex縮小が競合するためだ。選択肢へ通常のscrollで到達できることとは別の、情報を読めないP1の不具合である。
+
+縦持ちでは解説と補助領域の自然な高さを保持し、問題パネルのscrollで本文全体へ到達する。解説内に同方向のscrollを重ねない。誤答履歴は既存の開閉を維持し、開いた一覧だけを40dvh以内の内部scrollへ制限する。長いsessionで履歴が伸び続けることを避けるための例外であり、本文は高さ0へ縮めない。横持ち・desktopのpane比率は変更しない。
+
+回帰試験は320×568の100%・170%、390×844の140%で、4図選択肢、回答後の解説末尾の実hit-test、解説の内部scroll不要、履歴の開閉と実表示高・高さ上限、次問から結果への到達、全体の横はみ出しを確認する。3ブラウザーの既存レイアウト試験（横向き、低い画面、editorを含む）も併用する。これはdesktopブラウザー上の小画面検証であり、スマートフォン実機の指操作の証明とは区別する。
+
+専用作業ディレクトリの`tmp/phone-survey/report.json`に、320×568・360×640・390×844、UIスケール100/140/170%の調査を保持する。全15条件で4図選択肢へscrollしてtapし、回答・結果へ到達した。`tmp/phone-survey/explanation-after.json`と`*-explanation-after.png`に解説の追加確認を保持する。常駐widget、図の独立拡大導線、25px程度の行label targetなどのP2候補は引き続き比較し、この修正で全体の表示密度や倍率は変えない。
+
+検証結果は`npm run check`成功（unit 192件）、新規9件と既存15件の計24ブラウザー試験成功。`tmp/phone-survey/explanation-before.json`と`*-explanation-before.png`は元のportrait規則をページへ再適用して再採取した対照であり、3ブラウザーとも本文高0pxを再現する。修正後は774〜776pxとなり、内部scrollなしで末尾へ到達する。元の失敗と修正後の記録は混同しない。
