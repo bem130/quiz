@@ -7,7 +7,7 @@ import { none } from '../../src/core/result.ts';
 import type { Result } from '../../src/core/result.ts';
 import { parseQuiz, serializeQuiz } from '../../src/core/schema.ts';
 import { openQuizStorage } from '../../src/web/storage/database.ts';
-import { isStoreRecord } from '../../src/web/storage/validation.ts';
+import { createPackageGuard, isStoreRecord } from '../../src/web/storage/validation.ts';
 
 function valueOf<T, E>(result: Result<T, E>): T {
     if (!result.ok) assert.fail(JSON.stringify(result.error));
@@ -22,6 +22,20 @@ function remoteRecord(source: string): PackageRecord {
     // 外部DTOには意図的に未検証の文字列を入れ、保存境界の再検証を通す。
     return { id: JSON.stringify(['remote', source]), source, json: revision, revision, updatedAt: 1 };
 }
+
+await test('同じ版を再利用してもID、出典、本文、日時、別の版の検証を省かない', () => {
+    const record = remoteRecord('https://safe.example/verified.json');
+    const guard = createPackageGuard();
+    assert.ok(guard.check(record));
+    assert.ok(guard.check({ ...record, json: record.json + '\n', updatedAt: 2 }));
+    for (const value of [
+        { ...record, id: 'unscoped' }, { ...record, source: 'https://safe.example/changed.json' },
+        { ...record, json: record.json.replace('出典の検証', '改変された本文') }, { ...record, updatedAt: NaN },
+        { ...record, json: '{}', revision: '{}' }, { ...record, revision: record.revision + '\n' }
+    ]) assert.equal(guard.check(value), false);
+    guard.clear();
+    assert.ok(guard.check(record));
+});
 
 await test('非canonical・不正なremote出典の保存と復元を拒否し既存データを変えない', async (context) => {
     const storage = valueOf(await openQuizStorage('source-boundary', new IDBFactory()));

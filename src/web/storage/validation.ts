@@ -56,18 +56,44 @@ function draft(value: unknown): value is DraftRecord {
     return objectValue(value) && id(value['id']) && text(value['text']) && nonnegative(value['updatedAt']) && count(value['version']) && value['version'] > 0;
 }
 
-function packageRecord(value: unknown): value is PackageRecord {
+function packageRecord(value: unknown, verified?: ReadonlySet<string>): value is PackageRecord {
     if (!objectValue(value) || !id(value['id']) || !id(value['source']) || !text(value['json']) ||
-        !isRevision(value['revision']) || !nonnegative(value['updatedAt']) || !parsePackageId(value['id']).ok) return false;
-    const parsed = parseQuizJson(value['json']);
+        !text(value['revision']) || !nonnegative(value['updatedAt']) || !parsePackageId(value['id']).ok) return false;
     const source = parseRecordKey(value['id']);
-    if (!parsed.ok || serializeQuiz(parsed.value) !== value['revision'] || !source.ok || source.value[1] !== value['source']) return false;
+    if (!source.ok || source.value[1] !== value['source']) return false;
+    if (!verified?.has(value['revision']) && !isRevision(value['revision'])) return false;
+    // isRevision は本文の schema と正規形を検証済み。表記が異なる既存データだけ照合し直す。
+    if (value['json'] !== value['revision']) {
+        const parsed = parseQuizJson(value['json']);
+        if (!parsed.ok || serializeQuiz(parsed.value) !== value['revision']) return false;
+    }
     if (source.value[0] === 'remote') {
         // backup/DBも外部入力であり、Webで正規化済みというcoreの前提を再確認する。
         const canonical = resolveHttpUrl(value['source'], value['source']);
         return canonical.ok && canonical.value === value['source'];
     }
     return true;
+}
+
+/** 接続中に検証した正規形の本文だけを照合に使う。ID・出典・時刻は毎回検証する。 */
+export function createPackageGuard() {
+    const verified = new Set<string>();
+    let units = 0;
+    const maxUnits = 4 * 1024 * 1024;
+    function check(value: unknown): value is PackageRecord {
+        if (!packageRecord(value, verified)) return false;
+        const revision = value.revision;
+        if (revision.length > maxUnits || verified.has(revision)) return true;
+        while (verified.size >= 64 || units + revision.length > maxUnits) {
+            const oldest = verified.values().next();
+            if (oldest.done) break;
+            units -= oldest.value.length;
+            verified.delete(oldest.value);
+        }
+        verified.add(revision); units += revision.length;
+        return true;
+    }
+    return { check, clear(): void { verified.clear(); units = 0; } };
 }
 
 export function scoped(value: string, packageId: string, kind: string, size: number): boolean {

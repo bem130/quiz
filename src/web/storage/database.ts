@@ -6,7 +6,7 @@ import type {
     SessionSummary, SettingRecord, StorageError, StoreName, UserRecord
 } from './types.ts';
 import { STORE_NAMES, storageKey } from './types.ts';
-import { failure, isStoreRecord, questionReferences, scoped, success, validateBackup } from './validation.ts';
+import { createPackageGuard, failure, isStoreRecord, questionReferences, scoped, success, validateBackup } from './validation.ts';
 import type { StoreRecord } from './validation.ts';
 
 export const DATABASE_NAME = 'bem130-quiz-web-v1';
@@ -38,29 +38,33 @@ function completion(transaction: IDBTransaction): Promise<Result<true, StorageEr
     });
 }
 
-async function readOne<K extends StoreName>(transaction: IDBTransaction, name: K, key: string): Promise<Result<Option<StoreRecord<K>>, StorageError>> {
+function validRecord<K extends StoreName>(name: K, value: unknown, guard?: (value: unknown) => value is StoreRecord<K>): value is StoreRecord<K> {
+    return guard === undefined ? isStoreRecord(name, value) : guard(value);
+}
+
+async function readOne<K extends StoreName>(transaction: IDBTransaction, name: K, key: string, guard?: (value: unknown) => value is StoreRecord<K>): Promise<Result<Option<StoreRecord<K>>, StorageError>> {
     const operation: IDBRequest<unknown> = transaction.objectStore(name).get(key);
     const result = await request(operation);
     if (!result.ok) return result;
     if (result.value === undefined) return success({ kind: 'none' });
-    if (!isStoreRecord(name, result.value)) return failure('invalid', `${name}の保存内容が不正である。`);
+    if (!validRecord(name, result.value, guard)) return failure('invalid', `${name}の保存内容が不正である。`);
     return success({ kind: 'some', value: result.value });
 }
 
-async function readAll<K extends StoreName>(transaction: IDBTransaction, name: K): Promise<Result<ReadonlyArray<StoreRecord<K>>, StorageError>> {
+async function readAll<K extends StoreName>(transaction: IDBTransaction, name: K, guard?: (value: unknown) => value is StoreRecord<K>): Promise<Result<ReadonlyArray<StoreRecord<K>>, StorageError>> {
     const result: Result<unknown, StorageError> = await request(transaction.objectStore(name).getAll());
     if (!result.ok) return result;
     if (!Array.isArray(result.value)) return failure('invalid', `${name}の保存内容が不正である。`);
     const entries: StoreRecord<K>[] = [];
     for (const value of result.value) {
-        if (!isStoreRecord(name, value)) return failure('invalid', `${name}の保存内容が不正である。`);
+        if (!validRecord(name, value, guard)) return failure('invalid', `${name}の保存内容が不正である。`);
         entries.push(value);
     }
     return success(entries);
 }
 
-async function put<K extends StoreName>(transaction: IDBTransaction, name: K, value: StoreRecord<K>): Promise<Result<true, StorageError>> {
-    if (!isStoreRecord(name, value)) return failure('invalid', `${name}に保存する値が不正である。`);
+async function put<K extends StoreName>(transaction: IDBTransaction, name: K, value: StoreRecord<K>, guard?: (value: unknown) => value is StoreRecord<K>): Promise<Result<true, StorageError>> {
+    if (!validRecord(name, value, guard)) return failure('invalid', `${name}に保存する値が不正である。`);
     const result = await request(transaction.objectStore(name).put(value));
     return result.ok ? success(true) : result;
 }
@@ -125,6 +129,7 @@ function summarized(attempts: ReadonlyArray<AttemptRecord>, durationMs: number):
  */
 export class QuizStorage {
     private readonly database: IDBDatabase;
+    private readonly packageGuard = createPackageGuard();
     private generation: string;
     private closed = false;
 
@@ -136,6 +141,7 @@ export class QuizStorage {
 
     close(): void {
         this.closed = true;
+        this.packageGuard.clear();
         this.database.close();
     }
 
@@ -166,7 +172,7 @@ export class QuizStorage {
 
     listUsers(): Promise<Result<ReadonlyArray<UserRecord>, StorageError>> { return this.run('readonly', (transaction) => readAll(transaction, 'users')); }
     listDrafts(): Promise<Result<ReadonlyArray<DraftRecord>, StorageError>> { return this.run('readonly', (transaction) => readAll(transaction, 'drafts')); }
-    listPackages(): Promise<Result<ReadonlyArray<PackageRecord>, StorageError>> { return this.run('readonly', (transaction) => readAll(transaction, 'packages')); }
+    listPackages(): Promise<Result<ReadonlyArray<PackageRecord>, StorageError>> { return this.run('readonly', (transaction) => readAll(transaction, 'packages', this.packageGuard.check)); }
     listAttempts(): Promise<Result<ReadonlyArray<AttemptRecord>, StorageError>> { return this.run('readonly', (transaction) => readAll(transaction, 'attempts')); }
     listSessions(): Promise<Result<ReadonlyArray<SessionRecord>, StorageError>> { return this.run('readonly', (transaction) => readAll(transaction, 'sessions')); }
     listSchedule(): Promise<Result<ReadonlyArray<ScheduleRecord>, StorageError>> { return this.run('readonly', (transaction) => readAll(transaction, 'schedule')); }
@@ -299,7 +305,7 @@ export class QuizStorage {
             const existing = await readOne(transaction, 'sessions', value.id); if (!existing.ok) return existing;
             if (existing.value.kind === 'some') return failure('conflict', 'セッションIDは既に使われている。');
             for (const id of value.packageIds) {
-                const entry = await readOne(transaction, 'packages', id); if (!entry.ok) return entry;
+                const entry = await readOne(transaction, 'packages', id, this.packageGuard.check); if (!entry.ok) return entry;
                 if (entry.value.kind === 'none') return failure('missing', '題庫が存在しない。');
                 const replayPackage = value.replay.packages.find((record) => record.id === id);
                 if (!replayPackage || replayPackage.revision !== entry.value.value.revision) return failure('conflict', '開始時の題庫revisionが保存内容と一致しない。');
@@ -330,29 +336,31 @@ export class QuizStorage {
     }
 
     /** 題庫更新は検証後に確定し、旧回答を除去したセッション集計を同時に再計算する。 */
-    replacePackage(value: PackageRecord, expectedRevision: Option<string>): Promise<Result<PackageRecord, StorageError>> {
+    replacePackage(value: Omit<PackageRecord, 'revision'> | PackageRecord, expectedRevision: Option<string>): Promise<Result<PackageRecord, StorageError>> {
         const parsed = parseQuizJson(value.json);
         if (!parsed.ok) return Promise.resolve(failure('invalid', '題庫のJSONまたはschemaが不正である。'));
         const canonical = serializeQuiz(parsed.value);
         const next = { ...value, json: canonical, revision: canonical };
-        if (!isStoreRecord('packages', next)) return Promise.resolve(failure('invalid', '題庫の保存情報が不正である。'));
+        if (!this.packageGuard.check(next)) return Promise.resolve(failure('invalid', '題庫の保存情報が不正である。'));
         return this.run('readwrite', async (transaction) => {
-            const existing = await readOne(transaction, 'packages', next.id); if (!existing.ok) return existing;
+            const existing = await readOne(transaction, 'packages', next.id, this.packageGuard.check); if (!existing.ok) return existing;
             if ((expectedRevision.kind === 'none' && existing.value.kind === 'some') ||
                 (expectedRevision.kind === 'some' && (existing.value.kind === 'none' || existing.value.value.revision !== expectedRevision.value))) {
                 return failure('conflict', '題庫は別の画面で更新されている。再読み込みが必要である。');
             }
-            if (existing.value.kind === 'some' && existing.value.value.revision !== canonical) {
+            if (existing.value.kind === 'some') {
+                // 取得中の別タブ更新を検出した後で、同一内容の書き戻しと更新日時の変更を省く。
+                if (existing.value.value.revision === canonical) return success(existing.value.value);
                 const purged = await this.purgePackage(transaction, next.id, next.updatedAt); if (!purged.ok) return purged;
             }
-            const saved = await put(transaction, 'packages', next);
+            const saved = await put(transaction, 'packages', next, this.packageGuard.check);
             return saved.ok ? success(next) : saved;
         });
     }
 
     deletePackage(id: string, now: number): Promise<Result<true, StorageError>> {
         return this.run('readwrite', async (transaction) => {
-            const existing = await readOne(transaction, 'packages', id); if (!existing.ok) return existing;
+            const existing = await readOne(transaction, 'packages', id, this.packageGuard.check); if (!existing.ok) return existing;
             if (existing.value.kind === 'none') return failure('missing', '削除する題庫が存在しない。');
             const purged = await this.purgePackage(transaction, id, now); if (!purged.ok) return purged;
             const sessions = await readAll(transaction, 'sessions'); if (!sessions.ok) return sessions;
@@ -503,7 +511,7 @@ export class QuizStorage {
             if (!counter.ok) return counter;
             return put(transaction, 'settings', { id: GENERATION_KEY, value: nextGeneration });
         });
-        if (restored.ok) this.generation = nextGeneration;
+        if (restored.ok) { this.generation = nextGeneration; this.packageGuard.clear(); }
         return restored;
     }
 
