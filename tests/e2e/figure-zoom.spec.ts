@@ -38,6 +38,7 @@ test('問題文の図を拡大しても回答せず、倍率・回転・Escape�
     const oldWidth = await original.evaluate(node => node.getBoundingClientRect().width);
     const opener = page.getByRole('button', { name: /問題文の図：細かい構造図を拡大/u });
     await opener.tap();
+    const openedAt = await page.evaluate(() => performance.now());
     const dialog = page.getByRole('dialog', { name: '問題文の図：細かい構造図', exact: true }); await expect(dialog).toBeVisible();
     await opener.evaluate(node => { if (!(node instanceof HTMLButtonElement)) throw new Error('拡大buttonがない'); node.click(); node.click(); }); await expect(page.locator('.figure-zoom-dialog')).toHaveCount(1);
     await page.keyboard.press('1'); expect(await attempts(page)).toBe(0);
@@ -48,6 +49,8 @@ test('問題文の図を拡大しても回答せず、倍率・回転・Escape�
     await page.setViewportSize({ width: 568, height: 320 }); await expect(range).toHaveValue('400');
     for (let index = 0; index < 9; index += 1) { await page.keyboard.press('Tab'); expect(await dialog.evaluate(node => node.contains(document.activeElement))).toBe(true); }
     await page.keyboard.press('Escape'); await expect(dialog).toHaveCount(0); await expect(opener).toBeFocused(); expect(await attempts(page)).toBe(0);
+    // 回転やキー操作の所要時間に依存せず、誤連打防止の250msを過ぎてから独立した解答を行う。
+    await page.waitForFunction(start => performance.now() - start >= 250, openedAt);
     await page.locator('.choice').first().tap(); await expect(page.getByRole('button', { name: '次の問題', exact: true })).toBeEnabled(); expect(await attempts(page)).toBe(1);
 });
 
