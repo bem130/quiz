@@ -8,6 +8,7 @@ import type { Result } from '../../src/core/result.ts';
 import type { BackupSnapshot, SessionRecord } from '../../src/web/storage/types.ts';
 import { openQuizStorage } from '../../src/web/storage/database.ts';
 import { isStoreRecord } from '../../src/web/storage/validation.ts';
+import { ReplayValidationCache } from '../../src/web/storage/replay-validation-cache.ts';
 
 function userIdentity(value: string) { return valueOf(parseUserId(value)); }
 function sessionIdentity(value: string) { return valueOf(parseSessionId(value)); }
@@ -65,13 +66,16 @@ await test('実在する別questionもsessionの再生範囲外ならbackup復�
 });
 
 await test('同じrevisionの複数sessionは候補索引を共有し、異なるrevisionは別に検証する', () => {
-    const cache = new Map<string, ReadonlySet<string>>();
+    const cache = new ReplayValidationCache();
     const valid = replayFixture();
     assert.equal(isStoreRecord('sessions', valid.session, cache), true);
-    const firstCandidates = [...cache.values()].at(0);
+    const firstCandidates = cache.read(valid.id, valid.session.replay.packages.at(0)?.revision);
+    assert.equal(firstCandidates.kind, 'some');
     assert.equal(isStoreRecord('sessions', { ...valid.session, id: 'second' }, cache), true);
-    assert.equal(cache.size, 1);
-    assert.equal([...cache.values()].at(0), firstCandidates);
+    assert.equal(cache.usage.entries, 1);
+    const reused = cache.read(valid.id, valid.session.replay.packages.at(0)?.revision);
+    assert.ok(firstCandidates.kind === 'some' && reused.kind === 'some');
+    assert.equal(reused.value, firstCandidates.value);
     assert.equal(isStoreRecord('sessions', replayFixture(true).session, cache), false);
-    assert.equal(cache.size, 2);
+    assert.equal(cache.usage.entries, 2);
 });

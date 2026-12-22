@@ -1,6 +1,7 @@
 import { isRevision, parseQuizJson, serializeQuiz } from '../../core/schema.ts';
 import { isSessionId, isUserId, parsePackageId, parseRecordKey, recordKey } from '../../core/identity.ts';
-import { prepareQuiz } from '../../core/quiz-engine.ts';
+import { ReplayValidationCache } from './replay-validation-cache.ts';
+import type { ReplayIndex } from './replay-validation-cache.ts';
 import { resolveHttpUrl } from '../network.ts';
 import type { Option, Result } from '../../core/result.ts';
 import type {
@@ -88,8 +89,12 @@ function summary(value: unknown): value is SessionSummary {
         nonnegative(value['durationMs']) && value['correct'] + value['idk'] <= value['answered'];
 }
 
-function replayPackage(value: unknown): value is ReplayDescriptor['packages'][number] {
-    return objectValue(value) && id(value['id']) && isRevision(value['revision']) && parsePackageId(value['id']).ok;
+function replayPackage(value: unknown, cache: ReplayValidationCache, indexes: Map<string, ReplayIndex>): value is ReplayDescriptor['packages'][number] {
+    if (!objectValue(value) || !id(value['id'])) return false;
+    const index = cache.read(value['id'], value['revision']);
+    if (index.kind === 'none') return false;
+    indexes.set(value['id'], index.value);
+    return true;
 }
 
 function arrayOf<T>(value: unknown, guard: (value: unknown) => value is T): value is ReadonlyArray<T> {
@@ -100,9 +105,10 @@ function replayConfusion(value: unknown): value is ReplayDescriptor['confusions'
     return objectValue(value) && id(value['conceptId']) && id(value['wrongConceptId']) && nonnegative(value['score']) && value['score'] <= 1;
 }
 
-function replay(value: unknown, candidateCache: Map<string, ReadonlySet<string>>): value is ReplayDescriptor {
+function replay(value: unknown, candidateCache: ReplayValidationCache): value is ReplayDescriptor {
+    const indexes = new Map<string, ReplayIndex>();
     if (!objectValue(value) || value['version'] !== 1 || typeof value['retry'] !== 'boolean' || !text(value['seed']) || !strings(value['allowedPatternIds']) || !strings(value['questionIds']) ||
-        !arrayOf(value['packages'], replayPackage) || !arrayOf(value['schedules'], schedule) ||
+        !arrayOf(value['packages'], (entry): entry is ReplayDescriptor['packages'][number] => replayPackage(entry, candidateCache, indexes)) || !arrayOf(value['schedules'], schedule) ||
         !arrayOf(value['confusions'], replayConfusion) || !arrayOf(value['conceptStats'], conceptStats) || !objectValue(value['completion'])) return false;
     const completion = value['completion'];
     if (!(completion['kind'] === 'drain' || (completion['kind'] === 'questions' && count(completion['count']) && completion['count'] > 0) ||
@@ -117,34 +123,21 @@ function replay(value: unknown, candidateCache: Map<string, ReadonlySet<string>>
     };
     if (value['allowedPatternIds'].length === 0 || !value['allowedPatternIds'].every((key) => matchesScope(key, 'pattern', 3))) return false;
     const knownPatterns = new Set<string>();
-    const knownRows = new Map<string, ReadonlySet<string>>();
     const knownConcepts = new Set<string>();
-    const availableCandidates = new Set<string>();
+    const availableCandidates = new Map<string, string>();
     for (const entry of value['packages']) {
-        const quiz = parseQuizJson(entry.revision);
-        const packageId = parsePackageId(entry.id);
-        if (!quiz.ok || !packageId.ok) return false;
-        const cacheKey = recordKey([entry.id, entry.revision]);
-        let candidates = candidateCache.get(cacheKey);
-        if (candidates === undefined) {
-            candidates = new Set(prepareQuiz(quiz.value, packageId.value, entry.revision).candidates.map((candidate) => String(candidate.id)));
-            candidateCache.set(cacheKey, candidates);
-        }
-        for (const key of candidates) availableCandidates.add(key);
-        for (const pattern of quiz.value.patterns) knownPatterns.add(recordKey(['pattern', entry.id, pattern.id]));
-        knownRows.set(entry.id, new Set(quiz.value.table.map((row) => row.id)));
-        for (const row of quiz.value.table) knownConcepts.add(recordKey(['concept', entry.id, row.conceptId.kind === 'some' ? row.conceptId.value : row.id]));
+        const index = indexes.get(entry.id); if (index === undefined) return false;
+        for (const [key, pattern] of index.questions) availableCandidates.set(key, pattern);
+        for (const key of index.patterns) knownPatterns.add(key);
+        for (const key of index.concepts) knownConcepts.add(key);
     }
     if (!value['allowedPatternIds'].every((key) => knownPatterns.has(key))) return false;
     const candidateIds = new Set(value['questionIds']);
+    const allowedPatterns = new Set(value['allowedPatternIds']);
     if (candidateIds.size === 0 || candidateIds.size !== value['questionIds'].length) return false;
     for (const key of candidateIds) {
-        if (!availableCandidates.has(key)) return false;
-        const tuple = parseRecordKey(key);
-        if (!tuple.ok) return false;
-        const [kind, packageId, patternId, rowId] = tuple.value;
-        if (kind !== 'question' || tuple.value.length !== 4 || typeof packageId !== 'string' || typeof patternId !== 'string' || typeof rowId !== 'string' ||
-            !value['allowedPatternIds'].includes(recordKey(['pattern', packageId, patternId])) || !knownRows.get(packageId)?.has(rowId)) return false;
+        const pattern = availableCandidates.get(key);
+        if (pattern === undefined || !allowedPatterns.has(pattern)) return false;
     }
     if (new Set(value['schedules'].map((entry) => entry.id)).size !== value['schedules'].length ||
         new Set(value['conceptStats'].map((entry) => entry.id)).size !== value['conceptStats'].length ||
@@ -155,7 +148,7 @@ function replay(value: unknown, candidateCache: Map<string, ReadonlySet<string>>
         entry.id === recordKey([entry.userId, entry.packageId, entry.conceptId]));
 }
 
-function session(value: unknown, candidateCache: Map<string, ReadonlySet<string>>): value is SessionRecord {
+function session(value: unknown, candidateCache: ReplayValidationCache): value is SessionRecord {
     if (!objectValue(value)) return false;
     const replayValue = value['replay'];
     if (!replay(replayValue, candidateCache)) return false;
@@ -211,12 +204,12 @@ function asset(value: unknown): value is AssetRecord {
 }
 
 /** IDBとバックアップの両境界で同じ検証を使う。 */
-export function isStoreRecord<K extends StoreName>(name: K, value: unknown, candidateCache = new Map<string, ReadonlySet<string>>()): value is StoreRecord<K> {
+export function isStoreRecord<K extends StoreName>(name: K, value: unknown, candidateCache?: ReplayValidationCache): value is StoreRecord<K> {
     switch (name) {
         case 'users': return user(value);
         case 'drafts': return draft(value);
         case 'packages': return packageRecord(value);
-        case 'sessions': return session(value, candidateCache);
+        case 'sessions': return session(value, candidateCache ?? new ReplayValidationCache());
         case 'attempts': return attempt(value);
         case 'schedule': return schedule(value);
         case 'confusion': return confusion(value);
@@ -230,7 +223,7 @@ export function isStoreRecord<K extends StoreName>(name: K, value: unknown, cand
 function records(value: unknown): value is DatabaseRecords {
     if (!objectValue(value)) return false;
     // 一つのbackup内で同じ題庫revisionを持つsessionは出題候補の準備を共有する。
-    const candidateCache = new Map<string, ReadonlySet<string>>();
+    const candidateCache = new ReplayValidationCache();
     for (const name of STORE_NAMES) {
         const entries: unknown = value[name];
         if (!Array.isArray(entries)) return false;
