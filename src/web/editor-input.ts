@@ -45,23 +45,24 @@ export async function createInputSurface(mode: InputMode, host: HTMLElement): Pr
     const clear = (): void => { changes.clear(); cursors.clear(); starts.clear(); ends.clear(); };
     const common = { mode, onChange: changes.subscribe, onCursor: cursors.subscribe, onCompositionStart: starts.subscribe, onCompositionEnd: ends.subscribe };
     if (mode === 'native') {
-        let sourceText = '';
+        let sourceText = ''; let hasCrLf = false;
         const input = document.createElement('textarea'); input.dataset['draftInput'] = 'native';
         input.readOnly = true;
         input.setAttribute('aria-label', '問題JSONの編集'); input.spellcheck = false; input.autocapitalize = 'off';
         input.wrap = 'soft'; input.style.width = '100%'; input.style.height = '100%'; input.style.resize = 'none'; input.style.fontFamily = 'monospace';
-        const changed = (): void => { sourceText = input.value; changes.emit(); }; const cursor = (): void => cursors.emit();
+        const changed = (): void => { sourceText = input.value; hasCrLf = false; changes.emit(); }; const cursor = (): void => cursors.emit();
         input.addEventListener('input', changed); input.addEventListener('select', cursor); input.addEventListener('keyup', cursor); input.addEventListener('click', cursor);
         input.addEventListener('compositionstart', start); input.addEventListener('compositionend', end);
         host.replaceChildren(input);
-        return { ...common, getValue: () => sourceText, setValue(text): void { sourceText = text; input.value = text; },
+        return { ...common, getValue: () => sourceText, setValue(text): void { sourceText = text; hasCrLf = text.includes('\r\n'); input.value = text; },
             getOffset(): number {
                 // textareaはCRLFをLFへ正規化する。未編集の保存bufferへ逆写像する。
-                let raw = 0; let displayed = 0;
-                while (displayed < input.selectionStart && raw < sourceText.length) { raw += sourceText.charAt(raw) === '\r' && sourceText.charAt(raw + 1) === '\n' ? 2 : 1; displayed += 1; }
+                let raw = input.selectionStart;
+                if (!hasCrLf) return raw;
+                for (let at = sourceText.indexOf('\r\n'); at >= 0 && at < raw; at = sourceText.indexOf('\r\n', at + 2)) raw += 1;
                 return raw;
             },
-            jump(offset): void { revealNativeOffset(input, sourceText.slice(0, offset).replace(/\r\n?/gu, '\n').length); cursors.emit(); },
+            jump(offset): void { revealNativeOffset(input, hasCrLf ? sourceText.slice(0, offset).replace(/\r\n/gu, '\n').length : offset); cursors.emit(); },
             setReadOnly(value): void { input.readOnly = value; }, setTheme(): void {}, decorate(): void {},
             diagnose(issue): void { input.setAttribute('aria-invalid', issue.kind === 'none' ? 'false' : 'true'); },
             dispose(): void { input.removeEventListener('input', changed); input.removeEventListener('select', cursor); input.removeEventListener('keyup', cursor); input.removeEventListener('click', cursor); input.removeEventListener('compositionstart', start); input.removeEventListener('compositionend', end); clear(); input.remove(); }

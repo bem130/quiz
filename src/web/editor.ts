@@ -252,8 +252,7 @@ export async function mountDraftEditor(
         editor.decorate(next);
     };
     // カーソル移動では構文・数式のDOMを作り直さず、現在位置の強調だけを移す。
-    const updateJsonCursor = (): void => {
-        const cursor = editor.getOffset();
+    const updateJsonCursor = (cursor = editor.getOffset()): void => {
         let low = 0; let high = jsonSources.length;
         while (low < high) {
             const middle = Math.floor((low + high) / 2); const source = jsonSources.at(middle);
@@ -319,8 +318,12 @@ export async function mountDraftEditor(
     };
     const validate = (): void => {
         previewDirty = true; jsonDirty = true; rowRanges = [];
-        jsonSources = []; currentJsonSource = none; jsonPreview.replaceChildren();
-        if (active.kind === 'none') { parsed = none; preview.replaceChildren(); jsonPreview.replaceChildren(); diagnostic.textContent = 'ファイルを作成または選択する。'; return; }
+        jsonSources = []; currentJsonSource = none;
+        if (active.kind === 'none') {
+            generation += 1; indexedText = ''; index = { ranges: new Map(), strings: [] }; parsed = none;
+            preview.replaceChildren(); jsonPreview.replaceChildren(); diagnostic.textContent = 'ファイルを作成または選択する。'; return;
+        }
+        if (jsonPreview.hidden) jsonPreview.replaceChildren();
         const text = active.value.text;
         indexedText = text;
         const result = parseQuizJson(text);
@@ -343,7 +346,8 @@ export async function mountDraftEditor(
             rowRanges = result.value.table.flatMap((_, row) => {
                 const range = index.ranges.get(`$.table[${row}]`); return range === undefined ? [] : [{ range, row }];
             });
-            renderPreview();
+            if (preview.hidden) { generation += 1; preview.replaceChildren(); }
+            else renderPreview();
         }
         decorate(); renderJson();
     };
@@ -571,7 +575,7 @@ export async function mountDraftEditor(
         if (candidate !== undefined && candidate.range.start <= offset && offset < candidate.range.end && rowSelect.value !== String(candidate.row)) {
             rowSelect.value = String(candidate.row); previewDirty = true; renderPreview();
         }
-        if (!jsonPreview.hidden) updateJsonCursor();
+        if (!jsonPreview.hidden) updateJsonCursor(offset);
     };
     const wireInput = (): void => {
         subscriptions = [editor.onChange(changed), editor.onCompositionStart(compositionStarted), editor.onCompositionEnd(compositionEnded), editor.onCursor(cursorChanged)];
