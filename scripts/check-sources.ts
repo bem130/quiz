@@ -29,7 +29,9 @@ async function check(): Promise<void> {
         const extension = path.extname(name).toLowerCase();
         if (relative.startsWith('js/') || relative.startsWith('css/') ||
             ['index.php', 'entry.php', 'config.php', 'manifest.php', 'manifest.webmanifest', 'sw.php', 'sw.js', 'cli.mjs', 'verify-json-parser.mjs', 'server.py', 'script.py', '.htaccess'].includes(relative)) throw new Error(`Superseded application source remains: ${relative}`);
-        if (relative.startsWith('src/') && !['.ts', '.css'].includes(extension)) throw new Error(`Application source outside TypeScript checks: ${relative}`);
+        // 実行sourceとは別の、出典確認済みfontとライセンス原文だけを明示許可する。
+        const fontAsset = relative === 'src/web/fonts/KleeOne-Regular.woff2' || relative === 'src/web/fonts/OFL.txt';
+        if (relative.startsWith('src/') && !['.ts', '.css'].includes(extension) && !fontAsset) throw new Error(`Application source outside TypeScript checks: ${relative}`);
         if (relative.startsWith('public/') && ['.js', '.mjs', '.ts', '.php', '.html'].includes(extension)) throw new Error(`Executable public source bypasses the build: ${relative}`);
         if (extension === '.php' && !relative.startsWith('tests/ogp/') && relative !== 'ogp-card.php') throw new Error(`Unexpected PHP source: ${relative}`);
         if (!textExtensions.has(extension)) continue;

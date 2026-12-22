@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { build } from 'vite';
 import productionConfig from '../../vite.config.ts';
-import { appAssetsPlugin, applicationVersion, emitStaticData, entryPath, inspectOutput, precacheAssets } from '../../scripts/build-assets.ts';
+import { appAssetsPlugin, applicationVersion, emitFontLicense, emitStaticData, entryPath, inspectOutput, precacheAssets } from '../../scripts/build-assets.ts';
 
 async function fixture(run: (directory: string) => Promise<void>): Promise<void> {
     const directory = await mkdtemp(path.join(os.tmpdir(), 'quiz-assets-test-'));
@@ -48,6 +48,31 @@ await test('entry参照は公開dataの相対JSONへ限定しエンコードし�
     for (const value of ['../secret.json', '/data/a.json', 'https://example.test/a.json', 'data/%2e%2e/secret.json', 'data%5c..%5csecret.json', 'data/a.json?token=secret', 'data//a.json', 'data/a.svg']) {
         assert.throws(() => entryPath(value));
     }
+});
+
+await test('font/license原文も版へ反映し、HTMLescapeしたlicenseとfontの実出力をprecacheへ収録する', async () => {
+    await fixture(async root => {
+        const output = path.join(root, 'output'); await mkdir(output); await shell(output);
+        const bytes = new Uint8Array([1, 2, 3]);
+        await file(root, 'src/web/fonts/KleeOne-Regular.woff2', bytes);
+        await file(root, 'src/web/fonts/OFL.txt', 'Copyright & OFL <script>not executable</script>');
+        const before = applicationVersion(root);
+        await file(root, 'src/web/fonts/OFL.txt', 'Copyright & complete OFL <script>not executable</script>');
+        assert.notEqual(applicationVersion(root), before);
+        const licenseVersion = applicationVersion(root);
+        await file(root, 'src/web/fonts/KleeOne-Regular.woff2', new Uint8Array([3, 2, 1]));
+        assert.notEqual(applicationVersion(root), licenseVersion);
+        await emitFontLicense(root, output);
+        const html = await readFile(path.join(output, 'licenses/klee-one.html'), 'utf8');
+        assert.match(html, /Copyright &amp; complete OFL &lt;script&gt;not executable&lt;\/script&gt;/u);
+        assert.doesNotMatch(html, /<script[\s>]/iu);
+        assert.match(html, /df1ce1a4e498fbb05723e2c91fc3804a104a307a/u);
+        await file(output, 'assets/KleeOne-Regular-test.woff2', new Uint8Array([3, 2, 1]));
+        const assets = await precacheAssets(output, '/quiz/');
+        assert.ok(assets.some(asset => asset.url === '/quiz/licenses/klee-one.html' && asset.size === Buffer.byteLength(html)));
+        assert.ok(assets.some(asset => asset.url.endsWith('KleeOne-Regular-test.woff2') && asset.size === 3));
+        assert.ok(assets.every(asset => !asset.url.endsWith('OFL.txt')));
+    });
 });
 
 await test('全出力からfonts・WASM・workerもhash付きprecacheへ含める', async () => {

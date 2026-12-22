@@ -157,6 +157,25 @@ export async function precacheAssets(directory: string, base: string): Promise<r
         return { url: `${base}${file.split('/').map(encodeURIComponent).join('/')}`, sha256: createHash('sha256').update(buffer).digest('hex'), size: buffer.byteLength };
     }));
 }
+/** publicの手書きHTMLを例外許可せず、版管理したlicense原文から静的HTMLを生成する。 */
+export async function emitFontLicense(root: string, output: string): Promise<void> {
+    const fontPath = path.join(root, 'src/web/fonts/KleeOne-Regular.woff2');
+    const licensePath = path.join(root, 'src/web/fonts/OFL.txt');
+    if (!existsSync(fontPath) && !existsSync(licensePath)) return;
+    const font = await readFile(fontPath);
+    const license = await readFile(licensePath, 'utf8');
+    const escape = (value: string): string => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+    const digest = createHash('sha256').update(font).digest('hex');
+    const html = `<!doctype html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Klee One font license and source</title></head><body style="margin:1rem;font-family:system-ui,sans-serif;overflow-wrap:anywhere">
+<h1>Klee One Regular</h1><p>Copyright 2020 The Klee Project Authors. SIL Open Font License 1.1. Regular 400 only.</p>
+<p>Source: <a href="https://github.com/google/fonts/tree/df1ce1a4e498fbb05723e2c91fc3804a104a307a/ofl/kleeone">Google Fonts, commit df1ce1a4e498fbb05723e2c91fc3804a104a307a</a>. KleeOne-Regular.ttf converted to WOFF2 with FontTools 4.69.1 / Brotli 1.2.1, without glyph subsetting.</p>
+<p>Original TTF SHA256: bf4063f030cc2ae6adf0a11424a1888e5c0eb4438f1f6d02f52294af868e9b3a<br>Distributed WOFF2 SHA256: ${escape(digest)} (${font.byteLength} bytes)</p>
+<h2>Complete license</h2><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${escape(license)}</pre>
+</body></html>\n`;
+    await mkdir(path.join(output, 'licenses'), { recursive: true });
+    await writeFile(path.join(output, 'licenses/klee-one.html'), html, 'utf8');
+}
 export function appAssetsPlugin(version: string): Plugin {
     let config: ResolvedConfig;
     return {
@@ -165,6 +184,7 @@ export function appAssetsPlugin(version: string): Plugin {
         async closeBundle() {
             const output = path.resolve(config.root, config.build.outDir);
             const sources = await emitStaticData(config.root, output);
+            await emitFontLicense(config.root, output);
             await emitStaticSharePages(output, config.base, sources);
             const assets = await precacheAssets(output, config.base);
             await writeFile(path.join(output, 'app-version.json'), `${JSON.stringify({ version })}\n`, 'utf8');
