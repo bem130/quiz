@@ -76,13 +76,22 @@ test('登録済みと共有された一覧を一度ずつ取得し、変更の�
     expect(counts.get(bundled)).toBe(1); expect(counts.get(external)).toBe(1);
 });
 
-test('一覧の別名が同じURLにリダイレクトされた場合は最終URLを使い成功順で確定する', async ({ page }) => {
+test('別名が同じURLにリダイレクトされるとき、逆順に取得しても一覧の後の項目が残る', async ({ page }) => {
+    // two が最終 URL に到達するまで one のリダイレクトを保留し、通信の到着順を固定する。
+    let releaseFirst: () => void = () => {};
+    const secondArrived = new Promise<void>(resolve => { releaseFirst = resolve; });
     let received = 0;
     const server = createServer((request, response) => {
         response.setHeader('Access-Control-Allow-Origin', '*');
         response.setHeader('Cache-Control', 'no-store');
-        if (request.url === '/target.json') response.writeHead(200, { 'Content-Type': 'application/json' }).end(quiz(`取得${++received}`));
-        else response.writeHead(302, { Location: '/target.json' }).end();
+        const redirect = (): void => { response.writeHead(302, { Location: '/target.json' }).end(); };
+        if (request.url === '/one.json') secondArrived.then(redirect).catch(() => { response.destroy(); });
+        else if (request.url === '/two.json') redirect();
+        else if (request.url === '/target.json') {
+            const title = ++received === 1 ? '先着した一覧の2番目' : '後着した一覧の1番目';
+            response.writeHead(200, { 'Content-Type': 'application/json' }).end(quiz(title));
+            releaseFirst();
+        } else response.writeHead(404).end();
     });
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
     try {
@@ -90,8 +99,13 @@ test('一覧の別名が同じURLにリダイレクトされた場合は最終UR
         const files = ['one', 'two'].map(name => `http://127.0.0.1:${address.port}/${name}.json`);
         await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, label: 'リダイレクト', files } }));
         await page.goto('./'); await ready(page, 'リダイレクト');
+        expect(received).toBe(2);
         await expect(page.locator('.quiz-card')).toHaveCount(1);
-        await expect(page.locator('.quiz-card')).toContainText('取得2');
+        await expect(page.locator('.quiz-card')).toContainText('先着した一覧の2番目');
+        await expect(page.locator('.quiz-card')).toContainText(`http://127.0.0.1:${address.port}/target.json`);
         await expect(page.getByText('選択範囲: 2問', { exact: true })).toBeVisible();
-    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+    } finally {
+        releaseFirst();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
 });
