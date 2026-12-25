@@ -28,7 +28,8 @@ test.beforeEach(async ({ page }) => {
     await page.route(SOURCE, route => route.fulfill({ contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: fixture }));
 });
 async function start(page: Page, count = 2): Promise<void> {
-    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await page.goto('./'); await page.getByRole('checkbox').check();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     await page.getByLabel('学習・テスト', { exact: true }).selectOption('test'); await page.getByLabel('問題数', { exact: true }).fill(String(count));
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).click(); await expect(page.locator('.question-text')).toBeVisible();
 }

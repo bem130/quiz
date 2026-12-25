@@ -47,7 +47,7 @@ type Screen = Readonly<{ kind: 'menu' }> | Readonly<{ kind: 'editor' }> | Readon
     Readonly<{ kind: 'result'; session: SessionState }>;
 type ReadyState = Readonly<{ kind: 'ready'; data: Data; screen: Screen; selected: readonly PatternId[]; preferences: Preferences }>;
 type AppState = Readonly<{ kind: 'loading' }> | Readonly<{ kind: 'error'; message: string }> | ReadyState;
-type EntryLoadIntent = 'refresh' | 'manual' | 'shared' | 'shared-default';
+type EntryLoadIntent = 'refresh' | 'manual' | 'shared';
 type UpdateState = Readonly<{ kind: 'idle' | 'preparing' | 'reload' }> |
     Readonly<{ kind: 'ready'; registration: ServiceWorkerRegistration; worker: ServiceWorker }> |
     Readonly<{ kind: 'failed'; initial: boolean }>;
@@ -247,7 +247,7 @@ export class QuizApplication {
         const defaultEntry = new URL('entry.json', document.baseURI).href;
         const shared = incomingEntries.ok ? incomingEntries.value : [];
         const saved = this.state.data.entries;
-        const initial = await this.loadEntry(defaultEntry, shared.includes(defaultEntry) ? 'shared-default' : 'refresh');
+        const initial = await this.loadEntry(defaultEntry, shared.includes(defaultEntry) ? 'shared' : 'refresh');
         if (superseded()) return;
         const refreshed = new Map<string, Option<readonly PatternId[]>>([[defaultEntry, initial]]);
         for (const entry of saved) {
@@ -489,19 +489,18 @@ export class QuizApplication {
                 if (!item || item.record.revision !== revision) { errors.push(id); continue; }
                 for (const candidate of item.prepared.candidates) patterns.add(candidate.patternId);
             }
-            const selected = [...patterns];
-            const scopeInput = this.menuReloadReady ? new URL(location.href).searchParams.get('scope') : null;
-            const currentScope = scopeInput === null ? null : sharedScope(scopeInput, new Set(this.state.data.packages.flatMap(item => item.prepared.candidates.map(candidate => candidate.patternId))));
-            const keepsScope = currentScope?.ok === true && currentScope.value.kind === 'some';
-            if (this.state.kind === 'ready' && (intent === 'manual' || (intent !== 'shared' && !this.state.selected.length && !this.menuSelectionChanged && !keepsScope)) && (selected.length > 0 || errors.length === 0)) this.state = { ...this.state, selected };
-            if (intent === 'manual' && (selected.length > 0 || errors.length === 0)) {
+            // 自動更新は出題範囲を広げない。共有URLの範囲は起動時に一覧をまとめて適用する。
+            const loaded = patterns.size > 0 || errors.length === 0 ? some([...patterns]) : none;
+            if (intent === 'manual' && loaded.kind === 'some') {
+                this.state = { ...this.state, selected: loaded.value };
+                this.menuSelectionChanged = false;
                 this.sharedInputError = none;
                 const shared = new URL(location.href);
                 if (this.published.kind === 'some') shared.pathname = new URL(this.published.value.base).pathname;
                 shared.searchParams.set('entry', url.value); shared.searchParams.delete('entries'); shared.searchParams.delete('scope'); history.replaceState(null, '', shared);
             }
             this.inform(errors.length ? `${errors.length}ファイルを取得・検証できなかった。以前の有効版は保持している。` : `${plainText(entry.value.label)} を読み込んだ。`);
-            return selected.length > 0 || errors.length === 0 ? some(selected) : none;
+            return loaded;
         } finally { if (generation === this.loadingGeneration) { this.busy = false; this.render(); } }
     }
 
@@ -993,10 +992,7 @@ export class QuizApplication {
             preset.dataset['scalePreset'] = String(percent / 100); settings.append(preset);
         }
         const url = element('input'); url.type = 'url'; url.placeholder = 'https://example.com/entry.json'; url.setAttribute('aria-label', '問題一覧のURL');
-        settings.append(url, this.button('問題一覧を読み込む', async () => {
-            const loaded = await this.loadEntry(url.value, 'manual');
-            if (loaded.kind === 'some') this.menuSelectionChanged = false;
-        }, this.busy));
+        settings.append(url, this.button('問題一覧を読み込む', async () => { await this.loadEntry(url.value, 'manual'); }, this.busy));
         for (const entry of state.data.entries) {
             const item = element('div'); item.append(element('small', entry));
             item.append(this.button('更新', async () => { await this.loadEntry(entry, 'refresh', true); }, this.busy));

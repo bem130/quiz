@@ -19,4 +19,7 @@ test('entry由来の題庫をメニューから削除でき、再読込で戻せ
     await page.getByRole('button', { name: 'サンプルを再読込', exact: true }).click();
     await expect(cards).toHaveCount(3);
     await expect(svgCard).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'サンプルを再読込', exact: true })).toBeEnabled();
+    await expect(cards.locator('input:checked')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
 });

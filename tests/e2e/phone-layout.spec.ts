@@ -30,6 +30,7 @@ for (const config of [{ width: 320, height: 568, scale: 100 }, { width: 320, hei
         await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, files: ['./phone.json'] } }));
         await page.route('**/quiz/phone.json', route => route.fulfill({ contentType: 'application/json', body: definition() }));
         await page.goto('./');
+        await page.getByRole('checkbox').check();
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
         await page.getByRole('button', { name: `UIスケール ${config.scale}%`, exact: true }).click();

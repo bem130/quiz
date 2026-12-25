@@ -29,6 +29,7 @@ async function open(page: Page, clock = false): Promise<void> {
     // https://playwright.dev/docs/clock — OS時計・実機の休止復帰試験とは区別する。
     if (clock) await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
     await page.goto('./');
+    await page.getByRole('checkbox').check();
     await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     await expect(page.getByText('選択範囲: 2問', { exact: true })).toBeVisible();
     if (clock) await page.clock.pauseAt(new Date('2030-01-01T00:00:10Z'));

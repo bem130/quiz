@@ -17,7 +17,7 @@ test.beforeEach(async ({ page }) => {
 });
 test.afterEach(({ page }) => { expect(errors.get(page) ?? []).toEqual([]); });
 async function open(page: Page): Promise<void> {
-    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await page.goto('./'); await expect(page.getByRole('checkbox')).toBeEnabled();
 }
 async function details(page: Page, title: string): Promise<void> {
     const summary = page.locator('summary').filter({ hasText: title });
@@ -77,6 +77,7 @@ async function delayedEntry(page: Page): Promise<Readonly<{ requested: Promise<v
 
 test('headerの配色切替は未確定入力と選択を保ち、設定cycle・再起動・backup復元と同期する', async ({ page }) => {
     await open(page); const toggle = page.getByRole('button', { name: 'ダークテーマ', exact: true }); await theme(page, 'light');
+    await page.getByRole('checkbox').check();
     await details(page, 'ユーザー・表示・問題一覧');
     const name = page.getByLabel('新しいユーザー名', { exact: true }); await name.fill('未追加の日本語');
     await page.getByLabel('問題数', { exact: true }).fill('7');
@@ -104,7 +105,8 @@ test('回答savingとanswered中の配色操作は画面・回答を再作成せ
 const themeOriginalCommit = QuizStorage.prototype.commitAnswer;
 const themeGate = new Promise(resolve => { window.themeTest.release = resolve; });
 QuizStorage.prototype.commitAnswer = async function(command) { await themeGate; return themeOriginalCommit.call(this, command); };`);
-    await open(page); await page.getByLabel('学習・テスト', { exact: true }).selectOption('test');
+    await open(page); await page.getByRole('checkbox').check();
+    await page.getByLabel('学習・テスト', { exact: true }).selectOption('test');
     await page.getByLabel('問題数', { exact: true }).fill('1'); await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
     const heading = page.locator('.app-view main h2'); await expect(heading.locator('ruby rt')).toHaveText('がくしゅう');
     await expect(heading.locator('.gloss-base')).toHaveText('題庫'); await expect(heading).not.toContainText('[学習/');
@@ -293,6 +295,7 @@ function contrast(a: string, b: string): number {
 }
 test('主要文字・warning・操作境界・focusの計算色と図の白canvasはlight/darkで読める', async ({ page }) => {
     await open(page); await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('checkbox').check();
     await page.getByLabel('学習・テスト', { exact: true }).selectOption('test'); await page.getByLabel('問題数', { exact: true }).fill('1');
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
     await expect(page.locator('.question-text .diagram svg')).toHaveCount(2, { timeout: 30_000 });

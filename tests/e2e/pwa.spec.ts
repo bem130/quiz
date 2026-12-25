@@ -8,6 +8,7 @@ import path from 'node:path';
 import { build } from 'vite';
 import { outputFiles, precacheAssets } from '../../scripts/build-assets.ts';
 import { isPrecacheDiagnostic } from '../../src/core/precache-diagnostic.ts';
+import { selectAll } from './menu-helpers.ts';
 
 declare global { interface Window { pwaInstallDiagnostics: unknown[]; pwaRepeatedFailure: Promise<void> } }
 async function captureInstallDiagnostics(page: Page): Promise<readonly string[]> {
@@ -75,7 +76,9 @@ test('本番buildをprecacheした後はofflineで草稿を編集保存し、bro
     const restarted = context.pages().at(0) ?? await context.newPage();
     restarted.on('pageerror', error => errors.push(error.message));
     await restarted.goto(server.baseURL); await ready(restarted);
-    await restarted.getByRole('button', { name: '選択を解除', exact: true }).click();
+    await expect(restarted.getByRole('button', { name: 'すべて選択', exact: true })).toBeEnabled();
+    await expect(restarted.locator('.quiz-card input:checked')).toHaveCount(0);
+    await expect(restarted.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
     await restarted.locator('.quiz-card').filter({ hasText: 'オフラインで編集した題庫' }).getByRole('checkbox').check();
     await restarted.getByLabel('学習・テスト', { exact: true }).selectOption('test');
     await restarted.getByLabel('問題数', { exact: true }).fill('1');
@@ -374,6 +377,7 @@ test('旧版から新版を通知し、明示適用後も他tabの学習と旧ha
         const oldScript = await menu.locator('script[type=module][src]').getAttribute('src');
         expect(oldScript).toBeTruthy();
         const playing = await context.newPage(); await playing.goto(server.baseURL); await ready(playing);
+        await selectAll(playing);
         await playing.getByRole('button', { name: 'クイズを開始', exact: true }).click();
         await expect(playing.getByRole('button', { name: '分からない', exact: true })).toBeVisible();
         // 本物のIndexedDB transactionを保持し、回答commitを保存中にする。
@@ -608,6 +612,7 @@ for (const failure of ['integrity', 'worker404', 'mime'] as const) {
             await context.setOffline(true); await page.reload(); await ready(page);
             expect(await page.locator('script[type=module][src]').getAttribute('src')).toBe(oldScript);
             expect(await storedRows(page, 'users')).toEqual(before);
+            await selectAll(page);
             await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
             await expect(page.getByRole('button', { name: '分からない', exact: true })).toBeVisible();
         } finally { await server.close(); }
@@ -630,6 +635,7 @@ test('Service Workerへのアクセスを拒否されても起動と再試行が
         const users = await storedRows(page, 'users');
         await retry.click();
         await expect(page.getByRole('status')).toContainText('オフライン用の準備を完了できない');
+        await selectAll(page);
         await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
         await page.getByRole('button', { name: '中断して結果を見る', exact: true }).click();
         await page.getByRole('button', { name: 'メニューへ', exact: true }).click();
@@ -649,6 +655,7 @@ test(`初回の${failure === 'integrity' ? 'install整合性検査' : 'register�
         if (failure === 'integrity') server.breakInstall();
         else { server.publish(); server.denyAsset('sw.js'); }
         await page.goto(server.baseURL);
+        await selectAll(page);
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         await expect(page.getByRole('status')).toContainText('オフライン用の準備を完了できない');
         if (failure === 'integrity') await expectInstallDiagnostic(page, warnings, 'integrity', server.integrityAsset);
@@ -697,6 +704,7 @@ test('旧hashed editor資産がcacheにも配信元にも無ければ理由を�
             return removed;
         }, server.editorAsset);
         expect(removed).toBe(true);
+        await selectAll(page);
         await page.getByRole('button', { name: '草稿を編集', exact: true }).click();
         await expect(page.getByRole('status').filter({ hasText: '編集器を読み込めない' })).toBeVisible();
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();

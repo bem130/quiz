@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
+import { selectAll } from './menu-helpers.ts';
 
 const quiz = JSON.stringify({ version: 3, title: 'スクロール確認題庫', description: '入力と選択を保持する',
     table: [{ id: 'a', term: 'A' }, { id: 'b', term: 'B' }], patterns: Array.from({ length: 18 }, (_, i) => ({ id: `p${i}`, label: `出題パターン${i}`, tokens: [
@@ -11,7 +12,7 @@ test.beforeEach(async ({ page }) => {
     await page.route('**/quiz/menu-state.json', route => route.fulfill({ contentType: 'application/json', body: quiz }));
 });
 async function open(page: Page): Promise<void> {
-    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await page.goto('./'); await expect(page.getByRole('checkbox').first()).toBeEnabled();
     await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
     await page.getByLabel('新しいユーザー名', { exact: true }).fill('未確定の名前');
     await page.getByLabel('問題一覧のURL', { exact: true }).fill('https://unfinished.example/entry.json');
@@ -54,7 +55,7 @@ test('取込完了後の新しいcontrolled値とcaretを保存前のDOM状態�
     await expect(page.locator('.quiz-card')).toHaveCount(2);
 });
 test('checkboxの更新はDOMを置換せず入力・開閉・独立scroll・focusを保持する', async ({ page }) => {
-    await open(page);
+    await open(page); await selectAll(page);
     const panels = page.locator('.menu-layout > .panel');
     await panels.first().evaluate(node => { node.scrollTop = node.scrollHeight; });
     const checkbox = page.getByRole('checkbox').last(); await checkbox.scrollIntoViewIfNeeded();
@@ -84,7 +85,7 @@ for (const width of [320, 390]) test(`${width}pxの単一scrollでもcheckboxと
     await page.setViewportSize({ width, height: 800 }); await open(page);
     const layout = page.locator('.menu-layout'); const box = page.getByRole('checkbox').last(); await box.scrollIntoViewIfNeeded();
     const before = await layout.evaluate(node => node.scrollTop); expect(before).toBeGreaterThan(0);
-    await box.uncheck(); expect(await layout.evaluate(node => node.scrollTop)).toBe(before);
+    await box.check(); expect(await layout.evaluate(node => node.scrollTop)).toBe(before);
     await page.locator('.quiz-card button[data-ui-key=favorite]').dispatchEvent('click');
     await expect(page.locator('.quiz-card button[data-ui-key=favorite]')).toHaveAttribute('aria-pressed', 'true');
     expect(Math.abs(await layout.evaluate(node => node.scrollTop) - before)).toBeLessThanOrEqual(1);
@@ -141,7 +142,7 @@ test('表示中の題庫を削除しても近い残存題庫の位置とpaneのk
 });
 
 test('未確定数値の空欄を保持しても時間指定の開始をinactive欄が妨げない', async ({ page }) => {
-    await open(page); await page.getByLabel('問題数', { exact: true }).fill('');
+    await open(page); await page.getByRole('checkbox').first().check(); await page.getByLabel('問題数', { exact: true }).fill('');
     await page.getByLabel('終了条件', { exact: true }).selectOption('time');
     await expect(page.getByLabel('問題数', { exact: true })).toHaveValue(''); await expect(page.getByLabel('問題数', { exact: true })).toBeDisabled();
     await page.getByLabel('制限時間（分）', { exact: true }).fill('1');

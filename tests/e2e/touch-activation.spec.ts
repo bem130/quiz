@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
+import { selectAll } from './menu-helpers.ts';
 declare global { interface Window { touchTest: {
     now: number; oldChoice: HTMLElement | null; oldNext: HTMLElement | null;
     holdRefresh: boolean; refreshWaiting: boolean; releaseRefresh: () => void;
@@ -33,7 +34,7 @@ QuizStorage.prototype.listPackages = async function(...args) {
     });
     await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, files: ['./touch.json', './other.json'] } }));
     await page.route('**/quiz/other.json', route => route.fulfill({ contentType: 'application/json', body: quiz.replace('連打検証', '削除対象') }));
-    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await page.goto('./'); await selectAll(page);
     await expect(page.locator('.quiz-card')).toHaveCount(2);
     page.on('dialog', dialog => dialog.accept());
     await page.evaluate(() => { window.touchTest.holdRefresh = true; });
@@ -117,7 +118,7 @@ async function touch(target: Locator, fallback = false, cancel = false, move = f
     }, { fallback, cancel, move, detail });
 }
 async function start(page: Page): Promise<void> {
-    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await page.goto('./'); await page.getByRole('checkbox').check();
     await page.getByLabel('学習・テスト', { exact: true }).selectOption('test'); await page.getByLabel('問題数', { exact: true }).fill('3');
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).click(); await expect(page.locator('.choice')).toHaveCount(3);
 }

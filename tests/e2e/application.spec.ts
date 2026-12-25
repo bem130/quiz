@@ -34,7 +34,7 @@ async function controlledEntry(target: Page | BrowserContext): Promise<void> {
 async function open(page: Page, path = './'): Promise<void> {
     await page.goto(path);
     await expect(page.getByRole('heading', { name: '出題範囲', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.getByRole('checkbox').first()).toBeEnabled();
 }
 
 async function details(page: Page, name: string): Promise<void> {
@@ -111,13 +111,17 @@ test.beforeEach(async ({ page }) => {
 });
 test.afterEach(({ page }) => { expect(runtimeErrors.get(page) ?? []).toEqual([]); });
 
-test('clean起動のサンプルから範囲を絞り、少数題庫の枯渇・結果コピー・新規再挑戦を完了する', async ({ page }) => {
+test('未選択のサンプルから1範囲だけを選び、少数題庫の枯渇・結果コピー・新規再挑戦を完了する', async ({ page }) => {
     await open(page);
     for (const file of ['math-v3.json', 'multi-answer-v3.json', 'svg-v3.json']) {
         await expect(page.locator('.quiz-card').filter({ hasText: file })).toHaveCount(1);
     }
-    await page.getByRole('button', { name: '選択を解除', exact: true }).click();
+    await expect(page.getByRole('checkbox', { checked: true })).toHaveCount(0);
+    await expect(page.getByText('選択範囲: 0問', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
     await page.locator('.quiz-card').filter({ hasText: 'math-v3.json' }).getByRole('checkbox').first().check();
+    await expect(page.getByText('選択範囲: 4問', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     await startTest(page, 10);
     for (let index = 0; index < 4; index += 1) {
         await idk(page);
@@ -161,6 +165,7 @@ QuizStorage.prototype.commitAnswer = async function(command) {
     return originalCommit.call(this, command);
 };`);
     await open(page);
+    await page.getByRole('checkbox').check();
     await startTest(page, 2);
     const firstQuestion = await page.locator('.question-text').innerText();
     await page.locator('.choice').first().click();
@@ -183,6 +188,7 @@ QuizStorage.prototype.commitAnswer = async function(command) {
 
 test('開始ボタンの同時連打で複数sessionを作らない', async ({ page }) => {
     await controlledEntry(page); await open(page);
+    await page.getByRole('checkbox').check();
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).evaluate((button) => {
         if (!(button instanceof HTMLButtonElement)) throw new Error('開始ボタンがない。');
         button.click(); button.click();
@@ -200,7 +206,7 @@ QuizStorage.prototype.commitAnswer = async function(command) {
     if (window.applicationTest.calls === 1) return { ok: false, error: { kind: 'request', message: '保存失敗を注入' } };
     return originalCommit.call(this, command);
 };`);
-    await open(page); await startTest(page, 2);
+    await open(page); await page.getByRole('checkbox').check(); await startTest(page, 2);
     await page.locator('.choice').first().click();
     await expect(page.getByRole('status')).toContainText('回答をまだ保存できていない');
     expect(await records(page, 'attempts')).toHaveLength(0);
@@ -221,7 +227,7 @@ QuizStorage.prototype.finishSession = async function(...args) {
     if (call === 1) await finishGate;
     return result;
 };`);
-    await open(page); await startTest(page, 2);
+    await open(page); await page.getByRole('checkbox').check(); await startTest(page, 2);
     await page.getByRole('button', { name: '中断して結果を見る', exact: true }).click();
     await page.getByRole('button', { name: '結果の保存を再試行', exact: true }).click();
     await expect(page.getByRole('heading', { name: '結果', exact: true })).toBeVisible();
@@ -241,6 +247,7 @@ test('同名ユーザー再作成は新IDになり、完全backupをUIから復�
     await details(page, 'ユーザー・表示・問題一覧');
     await expect(page.getByLabel('ユーザー', { exact: true }).locator('option:checked')).toHaveText('同名利用者');
     const oldId = await page.getByLabel('ユーザー', { exact: true }).inputValue();
+    await page.getByRole('checkbox').check();
     await startTest(page, 2); await idk(page);
     await page.getByRole('button', { name: '中断して結果を見る', exact: true }).click();
     await page.getByRole('button', { name: 'メニューへ', exact: true }).click();
@@ -298,6 +305,8 @@ test('entry URLのpercentを保持し、外部entry共有をclean環境で再現
         const fresh = await clean.newPage();
         await open(fresh, shared);
         await expect(fresh.getByRole('checkbox', { name: /^テスト範囲/ })).toBeChecked();
+        await expect(fresh.getByRole('checkbox', { checked: true })).toHaveCount(1);
+        await expect(fresh.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         await expect(fresh.locator('.quiz-card').filter({ hasText: 'UI試験題庫' })).toHaveCount(1);
         await expect(fresh.locator('.quiz-card').filter({ hasText: 'math-v3.json' })).toHaveCount(1);
     } finally { await clean.close(); }
@@ -305,6 +314,7 @@ test('entry URLのpercentを保持し、外部entry共有をclean環境で再現
 
 test('外部entryが失敗しても読み込み済み題庫を保持して出題できる', async ({ page }) => {
     await controlledEntry(page); await open(page);
+    await page.getByRole('checkbox').check();
     const before = await records(page, 'packages');
     await page.route('https://offline.example.test/**', async (route) => { await route.abort('failed'); });
     await details(page, 'ユーザー・表示・問題一覧');
@@ -318,7 +328,6 @@ test('外部entryが失敗しても読み込み済み題庫を保持して出題
 
 test('listkeyとSVGの範囲を明示して出題し、選択肢のfile SVGも実表示する', async ({ page }) => {
     await open(page);
-    await page.getByRole('button', { name: '選択を解除', exact: true }).click();
     await page.locator('.quiz-card').filter({ hasText: 'multi-answer-v3.json' }).getByRole('checkbox').check();
     await startTest(page, 1); await idk(page);
     const saved = await records(page, 'attempts');
@@ -336,6 +345,7 @@ test('listkeyとSVGの範囲を明示して出題し、選択肢のfile SVGも�
 
 test('数値入力を設定変更で失わず、狭幅・UI拡大・IME中のキーを処理する', async ({ page }) => {
     await controlledEntry(page); await page.setViewportSize({ width: 320, height: 640 }); await open(page);
+    await page.getByRole('checkbox').check();
     await page.getByLabel('問題数', { exact: true }).fill('2');
     await page.getByLabel('学習・テスト', { exact: true }).selectOption('test');
     await expect(page.getByLabel('問題数', { exact: true })).toHaveValue('2');
@@ -430,6 +440,7 @@ test('問題固有の選択肢を直接表示し、回答後も同じ問題の�
     await page.route('**/quiz/entry.json', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ version: 3, label: '化学', files: ['./test-data/fixed.json'] }) }));
     await page.route('**/quiz/test-data/fixed.json', route => route.fulfill({ contentType: 'application/json', body: fixture }));
     await open(page);
+    await page.getByRole('checkbox').check();
     await startTest(page, 1);
     await expect(page.locator('.question-text')).toHaveText('Fe・Niとともにstainless steelの主要成分となり、不動態形成に寄与する元素は何か。');
     await expect(page.locator('.answer-blank')).toHaveCount(0);

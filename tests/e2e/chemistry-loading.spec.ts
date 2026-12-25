@@ -4,7 +4,8 @@ test('ordinary quizzes load without RDKit; SMILES loads it on demand and remains
     const requested: string[] = [];
     page.on('request', request => { if (/rdkit|chemistry\.ts/iu.test(request.url())) requested.push(request.url()); });
     await page.goto('./');
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.locator('.quiz-card')).toHaveCount(3);
+    await expect(page.getByRole('checkbox').first()).toBeEnabled();
     expect(requested).toEqual([]);
     await page.goto('tests/e2e/svg.html');
     await page.waitForFunction(() => Boolean(window.svgTest));

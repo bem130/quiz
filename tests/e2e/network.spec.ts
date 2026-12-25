@@ -34,7 +34,8 @@ test.afterAll(async () => { await new Promise<void>((resolve, reject) => server.
 
 test.beforeEach(async ({ page }) => {
     await page.goto('./');
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.locator('.quiz-card')).toHaveCount(3);
+    await expect(page.getByRole('button', { name: 'すべて選択', exact: true })).toBeEnabled();
     await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
 });
 
@@ -42,6 +43,8 @@ test('別originの実HTTP redirectとentry・題庫JSONのCORS許可を確認す
     await page.getByRole('textbox', { name: '問題一覧のURL' }).fill(`${origin}/redirect`);
     await page.getByRole('button', { name: '問題一覧を読み込む', exact: true }).click();
     await expect(page.locator('.quiz-card').filter({ hasText: `${origin}/allowed/data.json` })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.locator('.quiz-card').filter({ hasText: '/data/sample/' }).locator('input:checked')).toHaveCount(0);
     expect(observed.some(value => value === '/allowed/entry.json http://127.0.0.1:5173')).toBe(true);
     expect(observed.some(value => value === '/allowed/data.json http://127.0.0.1:5173')).toBe(true);
 });
@@ -53,10 +56,13 @@ for (const [route, notice] of [
 ] as const) {
     test(`実HTTP ${route}の失敗を空題庫と混同せず保存済み題庫を保持する`, async ({ page }) => {
         const before = await page.locator('.quiz-card').count();
+        const chosen = page.locator('.quiz-card').getByRole('checkbox').first();
+        await chosen.check();
         await page.getByRole('textbox', { name: '問題一覧のURL' }).fill(origin + route);
         await page.getByRole('button', { name: '問題一覧を読み込む', exact: true }).click();
         await expect(page.getByRole('status')).toContainText(notice);
         await expect(page.locator('.quiz-card')).toHaveCount(before);
+        await expect(chosen).toBeChecked();
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     });
 }

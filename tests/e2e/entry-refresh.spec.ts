@@ -98,11 +98,13 @@ test('別名が同じURLにリダイレクトされるとき、逆順に取得�
         const address = server.address(); if (!address || typeof address === 'string') throw new Error('HTTP fixtureの起動に失敗');
         const files = ['one', 'two'].map(name => `http://127.0.0.1:${address.port}/${name}.json`);
         await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, label: 'リダイレクト', files } }));
-        await page.goto('./'); await ready(page, 'リダイレクト');
+        await page.goto('./'); await expect(page.getByRole('status')).toContainText('リダイレクト');
         expect(received).toBe(2);
         await expect(page.locator('.quiz-card')).toHaveCount(1);
         await expect(page.locator('.quiz-card')).toContainText('先着した一覧の2番目');
         await expect(page.locator('.quiz-card')).toContainText(`http://127.0.0.1:${address.port}/target.json`);
+        await page.locator('.quiz-card').getByRole('checkbox').check();
+        await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         await expect(page.getByText('選択範囲: 2問', { exact: true })).toBeVisible();
     } finally {
         releaseFirst();

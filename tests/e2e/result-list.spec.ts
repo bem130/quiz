@@ -20,7 +20,8 @@ async function open(page: Page, count: number, pause = false): Promise<void> {
         table: Array.from({ length: count }, (_, index) => ({ id: `row-${index}`, prompt: `[設問/せつもん]{${index}/注記}${index}`, answer: `解答${index}`, formula: `$\\frac{x^{${index + 1}}}{\\sqrt{1+x^2}}$`, figure: { type: 'svg', value: svg, alt: '確認図' }, molecule: { type: 'smiles', value: 'CCO' } })),
         patterns: [{ id: 'p', tokens: [{ type: 'key', field: 'prompt' }, { type: 'key', field: 'formula' }, { type: 'key', field: 'figure' }, { type: 'key', field: 'molecule' }, { type: 'hide', id: 'h', value: [{ type: 'key', field: 'answer' }], answer: { mode: 'choice_from_entities' } }] }]
     } }));
-    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await page.goto('./'); await page.getByRole('checkbox').check();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     if (page.viewportSize()?.width === 320) {
         const summary = page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' });
         if (await summary.locator('..').getAttribute('open') === null) await summary.click();

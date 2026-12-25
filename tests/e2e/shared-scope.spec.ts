@@ -78,13 +78,39 @@ test('scope無しの複数shared entryは成功候補だけを集約し既定範
     await expect(page.locator('.quiz-card').filter({ hasText: '既定の正常題庫' }).getByRole('checkbox').nth(0)).not.toBeChecked();
 });
 
+test('登録済みの一覧は通常起動や更新で自動選択せず、最初に選んだ問題だけを対象にする', async ({ page }) => {
+    await defaults(page);
+    await page.goto(`./?${new URLSearchParams({ entry: origin + '/one/entry.json' })}`);
+    await expect(page.getByText('選択範囲: 6問', { exact: true })).toBeVisible();
+    await page.goto('./');
+    await expect(page.getByRole('status')).toContainText('/one/entry.json を読み込んだ');
+    await expect(page.locator('.quiz-card')).toHaveCount(2);
+    const checked = page.locator('.quiz-card input:checked');
+    const start = page.getByRole('button', { name: 'クイズを開始', exact: true });
+    await expect(checked).toHaveCount(0);
+    await expect(start).toBeDisabled();
+    await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
+    const update = page.getByRole('button', { name: '更新', exact: true });
+    const response = page.waitForResponse(origin + '/one/quiz.json');
+    await update.click(); await response; await expect(update).toBeEnabled();
+    await expect(checked).toHaveCount(0);
+    await expect(start).toBeDisabled();
+    await page.locator('.quiz-card').filter({ hasText: '/one/quiz.json' }).getByRole('checkbox').first().check();
+    await expect(checked).toHaveCount(1);
+    await expect(page.getByText('選択範囲: 3問', { exact: true })).toBeVisible();
+    await expect(start).toBeEnabled();
+});
+
 for (const [input, notice] of [['{', 'scopeが不正なJSON'], ['{}', 'scopeはpattern IDの配列'], ['[1]', 'scopeに不正なpattern ID'], ['missing', 'scopeに利用できないpattern']] as const) {
-    test(`不正scope ${input} は理由を示して既定の正常範囲を保持する`, async ({ page }) => {
+    test(`不正scope ${input} は理由を示して通常メニューを未選択にする`, async ({ page }) => {
         await defaults(page);
         const scope = input === 'missing' ? JSON.stringify([scoped('/one/quiz.json', 'missing')]) : input;
         await page.goto(`./?${new URLSearchParams({ scope }).toString()}`);
         await expect(page.getByRole('status')).toContainText(notice);
         await expect(page.getByRole('alert')).toContainText(notice);
+        await expect(page.getByText('選択範囲: 0問', { exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
+        await page.getByRole('button', { name: 'この題庫を選択', exact: true }).click();
         await expect(page.getByText('選択範囲: 6問', { exact: true })).toBeVisible();
         await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     });
