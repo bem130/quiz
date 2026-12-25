@@ -11,9 +11,9 @@ async function open(page: Page, kind: 'svg' | 'smiles' | 'text' | 'file' | 'smal
             { id: 'figures', tokens: ['図を選ぶ ', { type: 'hide', id: 'h', value: [{ type: 'key', field: 'figure' }], answer: { mode: 'choice_from_entities' } }] }] });
     await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, files: ['./zoom.json'] } }));
     await page.route('**/quiz/zoom.json', route => route.fulfill({ contentType: 'application/json', body }));
-    await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
-    await page.getByRole('button', { name: '選択を解除', exact: true }).click();
+    await page.goto('./');
     await page.locator('.pattern-choice').first().getByRole('checkbox').check();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     await page.getByLabel('学習・テスト', { exact: true }).selectOption('test');
     await page.getByLabel('問題数', { exact: true }).fill('1');
 }
@@ -178,7 +178,10 @@ test('保存済みfile SVGの拡大をoffline相当の取得待ち中にも使�
     await expect.poll(() => storeCount(page, 'assets')).toBe(1);
     const pending: Route[] = [];
     await page.route('**/quiz/zoom.svg', route => { pending.push(route); });
-    await page.reload(); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled(); await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
+    await page.reload();
+    await page.locator('.pattern-choice').first().getByRole('checkbox').check();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
     const opener = page.getByRole('button', { name: /問題文の図：file構造図を拡大/u }); await expect(opener).toBeVisible();
     await expect.poll(() => pending.length).toBeGreaterThan(0);
     await opener.click(); await expect(page.getByRole('dialog').locator('text')).toHaveText('NH2 small text'); await page.keyboard.press('Escape');

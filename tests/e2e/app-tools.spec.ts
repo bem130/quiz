@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { BrowserContext, Page, Route } from '@playwright/test';
+import { selectAll } from './menu-helpers.ts';
 
 declare global { interface Window { toolsTest: { copied: string; releaseRead?: () => void } } }
 function quiz(title: string): string {
@@ -12,10 +13,14 @@ async function routes(target: Page | BrowserContext): Promise<void> {
 }
 async function open(page: Page): Promise<void> {
     await routes(page); await page.goto('./');
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
-    await expect(page.getByText('選択範囲: 4問', { exact: true })).toBeVisible();
+    await expect(page.getByRole('checkbox')).toHaveCount(2);
+    await expect(page.getByRole('checkbox').first()).toBeEnabled();
+    await expect(page.getByText('選択範囲: 0問', { exact: true })).toBeVisible();
 }
 async function start(page: Page): Promise<void> {
+    await selectAll(page);
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.getByText('選択範囲: 4問', { exact: true })).toBeVisible();
     await page.getByLabel('学習・テスト', { exact: true }).selectOption('test');
     await page.getByLabel('問題数', { exact: true }).fill('1');
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
@@ -136,7 +141,8 @@ test('appのcacheだけを削除し、再起動後もユーザーと別scopeのc
     });
     page.once('dialog', async (dialog) => { await dialog.accept(); });
     await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'offline cacheを削除して再起動', exact: true }).click()]);
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.getByRole('checkbox').first()).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
     await expect.poll(() => page.evaluate(() => caches.keys())).toEqual(['quiz-web:%2Fother%2F:tools-test']);
     await expect(page.getByRole('option', { name: '保持する利用者', exact: true })).toHaveCount(1);
     await expect(page.getByLabel('ユーザー', { exact: true })).toHaveValue(userId);

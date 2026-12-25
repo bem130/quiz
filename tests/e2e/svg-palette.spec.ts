@@ -10,6 +10,7 @@ test('SVGパレットのトークンはテーマで切り替わる', async ({ pa
     await page.route('**/quiz/entry.json', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ version: 3, label: 'パレット', files: ['./palette.json'] }) }));
     await page.route('**/quiz/palette.json', route => route.fulfill({ contentType: 'application/json', body }));
     await page.goto('./');
+    await page.getByRole('checkbox').check();
     await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
     await page.getByRole('button', { name: 'クイズを開始', exact: true }).click();
     const figure = page.locator('.question-text svg');

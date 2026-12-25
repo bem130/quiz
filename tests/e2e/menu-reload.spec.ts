@@ -17,7 +17,8 @@ async function settled(page: Page): Promise<void> {
 }
 async function ready(page: Page): Promise<void> {
     await expect(page.getByRole('checkbox')).toHaveCount(60);
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.getByRole('button', { name: '草稿を編集', exact: true })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
     await settled(page);
 }
 function detail(page: Page, label: string) { return page.locator('summary').filter({ hasText: label }).locator('..'); }
@@ -169,7 +170,7 @@ test('再読み込み後の通信中に利用者が操作した新しい位置�
     });
     try {
         await page.reload({ waitUntil: 'domcontentloaded' }); await pending;
-        await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
+        await expect(page.getByRole('button', { name: '草稿を編集', exact: true })).toBeDisabled();
         await expand(page, settings);
         const scope = page.locator('[data-ui-key=menu-scope]');
         const chosen = await scope.evaluate(node => { node.scrollTop = 80; return node.scrollTop; });

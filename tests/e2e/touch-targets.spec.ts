@@ -37,7 +37,8 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
             }, true);
         });
         await page.goto('./');
-        await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+        await expect(page.getByRole('checkbox').first()).toBeEnabled();
+        await expect(page.getByRole('checkbox').first()).not.toBeChecked();
         expect(await page.evaluate(() => matchMedia('(any-pointer: coarse)').matches)).toBe(true);
         let lastTap = -Infinity;
         for (const viewport of [{ width: 320, height: 700 }, { width: 844, height: 390 }]) {
@@ -78,7 +79,7 @@ test.describe('文字倍率に依存しないtouch操作領域', () => {
     });
 
     test('小さい倍率でも草稿ツリーと短いボタンを押せて編集値を保存する', async ({ page }) => {
-        await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+        await page.goto('./'); await expect(page.getByRole('button', { name: '草稿を編集', exact: true })).toBeEnabled();
         await openSettings(page);
         await page.getByRole('button', { name: 'UIスケール 50%', exact: true }).click();
         await page.getByRole('button', { name: '草稿を編集', exact: true }).click();

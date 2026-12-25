@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
+import { selectAll } from './menu-helpers.ts';
 
 const scaleButton = (page: Page) => page.getByRole('button', { name: /^表示 [0-9]+%$/u });
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
@@ -8,7 +9,7 @@ const slider = (page: Page) => page.getByRole('slider', { name: '表示サイズ
 const dialog = (page: Page) => page.getByRole('dialog', { name: '表示サイズ' });
 const size = (page: Page) => page.evaluate(() => Number(document.documentElement.style.getPropertyValue('--text-scale')));
 async function open(page: Page): Promise<void> {
-    await page.goto('./'); await expect(button(page, 'クイズを開始')).toBeEnabled();
+    await page.goto('./'); await expect(button(page, '草稿を編集')).toBeEnabled();
     await expect(scaleButton(page)).toHaveText('表示 100%');
 }
 async function set(page: Page, percent: number): Promise<void> {
@@ -48,7 +49,7 @@ test('任意の整数倍率を確定し、入力・メニュー・プリセッ�
     expect(await size(page)).toBeCloseTo(.822); await expect(name).toHaveValue('編集中の内容');
     await expect(name).toHaveAttribute('data-preserved', 'yes');
     await expect(page.locator('[data-scale-preset][aria-pressed=true]')).toHaveCount(0);
-    await page.reload(); await expect(button(page, 'クイズを開始')).toBeEnabled();
+    await page.reload(); await expect(button(page, '草稿を編集')).toBeEnabled();
     await expect(scaleButton(page)).toHaveText('表示 137%');
     await expect(settings.locator('..')).toHaveAttribute('open', '');
     await scaleButton(page).click(); await button(page, '100%に戻す').click();
@@ -58,7 +59,7 @@ test('任意の整数倍率を確定し、入力・メニュー・プリセッ�
 });
 
 test('倍率ダイアログ中の数字・Enterで背景を採点せず元の問題と結果を保つ', async ({ page }) => {
-    await open(page); await button(page, 'ダークテーマ').click();
+    await open(page); await selectAll(page); await button(page, 'ダークテーマ').click();
     await page.getByLabel('学習・テスト', { exact: true }).selectOption('test');
     await page.getByLabel('問題数', { exact: true }).fill('1'); await button(page, 'クイズを開始').click();
     const question = page.locator('.question-text'); await expect(question).toBeVisible();
@@ -117,5 +118,5 @@ QuizStorage.prototype.setSetting = function(value) {
     await open(page); await set(page, 133);
     await expect(page.locator('.app-message')).toContainText('表示サイズを変更したが、設定を保存できない');
     await set(page, 133); await expect(page.locator('.app-message')).toHaveText('表示サイズを保存した。');
-    await page.reload(); await expect(button(page, 'クイズを開始')).toBeEnabled(); await expect(scaleButton(page)).toHaveText('表示 133%');
+    await page.reload(); await expect(button(page, '草稿を編集')).toBeEnabled(); await expect(scaleButton(page)).toHaveText('表示 133%');
 });

@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
+import { selectAll } from './menu-helpers.ts';
 
 const fixture = JSON.stringify({ version: 3, title: '長い出題一覧', description: '設定へ直接移動する', table: [{ id: 'a', term: 'A' }, { id: 'b', term: 'B' }],
     patterns: Array.from({ length: 60 }, (_, index) => ({ id: `p${index}`, label: `出題パターン ${index}`, tokens: [
@@ -9,14 +10,15 @@ async function open(page: Page): Promise<void> {
     await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, files: ['./compact.json'] } }));
     await page.route('**/quiz/compact.json', route => route.fulfill({ contentType: 'application/json', body: fixture }));
     await page.goto('./'); await expect(page.getByRole('checkbox')).toHaveCount(60);
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expect(page.getByRole('checkbox').first()).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
 }
 const disclosure = (page: Page) => page.locator('.menu-widget-disclosure');
 test.use({ hasTouch: true });
 
 for (const config of [{ width: 320, height: 568, scale: 170 }, { width: 390, height: 844, scale: 100 }]) {
     test(`${config.width}x${config.height}/${config.scale}%で要約は44px、長い一覧から設定と開始へ直接進める`, async ({ page }) => {
-        await page.setViewportSize(config); await open(page);
+        await page.setViewportSize(config); await open(page); await selectAll(page);
         await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
         await page.getByRole('button', { name: `UIスケール ${config.scale}%`, exact: true }).click();
         await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();

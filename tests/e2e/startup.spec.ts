@@ -8,6 +8,11 @@ async function intercept(page: Page, script: string): Promise<void> {
         const response = await route.fetch(); await route.fulfill({ response, body: `${await response.text()}\n${script}\n` });
     });
 }
+async function expectReadyMenu(page: Page): Promise<void> {
+    await expect(page.locator('.quiz-card')).toHaveCount(3);
+    await expect(page.getByRole('button', { name: 'すべて選択', exact: true })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeDisabled();
+}
 const errors = new WeakMap<Page, string[]>();
 test.beforeEach(async ({ page }) => {
     const messages: string[] = []; errors.set(page, messages); page.on('pageerror', (error) => messages.push(error.message));
@@ -33,7 +38,7 @@ openQuizStorage = async (...args) => {
     await page.getByRole('button', { name: '起動をやり直す', exact: true }).click();
     await expect.poll(() => page.evaluate(() => window.startupTest.calls)).toBe(2);
     await page.getByRole('button', { name: '起動をやり直す', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expectReadyMenu(page);
     const user = await page.getByLabel('ユーザー', { exact: true }).inputValue();
     await page.evaluate(() => { window.startupTest.releaseTwo(); window.startupTest.releaseOne(); });
     await expect.poll(() => page.evaluate(() => [...new Set(window.startupTest.closed)].sort())).toEqual([1, 2]);
@@ -57,7 +62,7 @@ QuizStorage.prototype.getSetting = function(id) {
     await page.goto('./');
     await expect.poll(() => page.evaluate(() => window.startupTest.calls)).toBe(1);
     await page.getByRole('button', { name: '起動をやり直す', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expectReadyMenu(page);
     await page.evaluate(() => window.startupTest.releaseOne());
     await expect(page.getByRole('heading', { name: '出題範囲', exact: true })).toBeVisible();
     await expect(page.getByText('古い設定取得の失敗', { exact: true })).toHaveCount(0);
@@ -89,7 +94,7 @@ QuizStorage.prototype.exportBackup = function() {
     const download = await downloaded; const path = await download.path(); if (path === null) throw new Error('退避ファイルがない');
     expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({ records: { drafts: [expect.objectContaining({ id: 'keep.json', text: '{未完成の草稿を保持する' })] } });
     await page.getByRole('button', { name: '再試行', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+    await expectReadyMenu(page);
     await expect(page.getByRole('heading', { name: '起動できない', exact: true })).toHaveCount(0);
     await page.locator('summary').filter({ hasText: 'バックアップ・復元' }).click();
     const retainedDownload = page.waitForEvent('download');

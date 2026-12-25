@@ -16,11 +16,13 @@ for (const viewport of [{ width: 320, height: 640 }, { width: 390, height: 844 }
         await page.setViewportSize(viewport);
         await page.route('**/quiz/entry.json', route => route.fulfill({ json: { version: 3, files: ['layout-data.json'] } }));
         await page.route('**/quiz/layout-data.json', route => route.fulfill({ contentType: 'application/json', body: definition }));
-        await page.goto('./'); await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
+        await page.goto('./'); await expect(page.getByRole('checkbox')).toBeEnabled();
         await page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' }).click();
         await page.getByLabel('新しいユーザー名', { exact: true }).fill('LongName'.repeat(45));
         await page.getByRole('button', { name: 'ユーザーを追加', exact: true }).click();
         await expect(page.locator('.app-header > span')).toHaveText('LongName'.repeat(45));
+        await page.getByRole('checkbox').check();
+        await expect(page.getByRole('button', { name: 'クイズを開始', exact: true })).toBeEnabled();
         const preferences = page.locator('summary').filter({ hasText: 'ユーザー・表示・問題一覧' });
         if (await preferences.locator('..').getAttribute('open') === null) await preferences.click();
         await page.getByRole('button', { name: 'UIスケール 170%', exact: true }).click();
